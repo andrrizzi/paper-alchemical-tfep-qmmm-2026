@@ -8,7 +8,7 @@ integrator               = md
 ; Start time and timestep in ps
 tinit                    = 0
 dt                       = 0.0005
-nsteps                   = 51000000
+nsteps                   = 204000000
 ;102 ns
 
 ld_seed = -1
@@ -18,8 +18,8 @@ init_step                = 0
 comm-mode                = Linear
 ; number of steps for center of mass motion removal
 nstcomm                  = 100
-nstcalcenergy		 = 100
-nstdhdl			= 10000
+nstcalcenergy		 = 400
+nstdhdl			= 40000
 ; group(s) for center of mass motion removal
 comm-grps                = 
 
@@ -37,16 +37,16 @@ nbfgscorr                = 10
 
 ; OUTPUT CONTROL OPTIONS
 ; Output frequency for coords (x), velocities (v) and forces (f)
-nstxout                  = 25000
-nstvout                  = 25000
+nstxout                  = 100000
+nstvout                  = 100000
 nstfout                  = 0
 ; Checkpointing helps you continue after crashes
 nstcheckpoint            = 1000
 ; Output frequency for energies to log file and energy file
-nstlog                   = 10000
-nstenergy                = 25000
+nstlog                   = 40000
+nstenergy                = 100000
 ; Output frequency and precision for xtc file
-nstxtcout                = 25000
+nstxtcout                = 100000
 xtc-precision            = 1000
 ; This selects the subset of atoms for the xtc file. You can
 ; select multiple groups. By default all atoms will be written.
