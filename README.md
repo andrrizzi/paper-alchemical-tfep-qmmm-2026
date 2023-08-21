@@ -3,7 +3,7 @@ the ``mdp``, ``p38/protein_amber``, ``p38/transformation_gaff2``, and ``topol_sh
 where copied from the ``pmx`` repository (at this repo commit: https://github.com/deGrootLab/pmx/tree/f53d851b74f94da92ff7b34b2d84896d1f2f6542).
 
 The ``mdp`` files where modified only to include the directory ``topol_shared`` among those searched for forcefield
-files and to log positions, energies, etc. with a different frequency. Moroever, ``mdp`` file of the equilibrium
+files and to log positions, energies, etc. with a different frequency. Moreover, ``mdp`` file of the equilibrium
 simulation used to generate the starting configurations for the nonequilibrium switching trajectories (which here is
 also used to train the normalizing flow) was modified as follows:
 - The length of the simulation was extended from 6 ns to 102 ns.
