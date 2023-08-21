@@ -1,7 +1,7 @@
 ; VARIOUS PREPROCESSING OPTIONS
 title                    = 
 include                  = -I../../../../topol_shared
-define                   = 
+define                   = -DFLEXIBLE
 
 ; RUN CONTROL PARAMETERS
 integrator               = mimic
