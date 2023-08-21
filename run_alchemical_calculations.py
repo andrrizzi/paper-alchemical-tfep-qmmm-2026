@@ -725,8 +725,8 @@ def create_eq_input_files(edge_dir_path):
             ['eq_l0.mdp', 'eq_l1.mdp']
     ):
         for suffix, top_file_name in zip(
-                ['_water', '_protein'],
-                ['topol_water.top', 'topol_amber.top']
+                ['_protein', '_water'],
+                ['topol_amber.top', 'topol_water.top']
         ):
             eq_subdir_name = prefix + suffix
             setup_subdir_name = 'stateA' + suffix
@@ -894,7 +894,7 @@ def sbatch_eq(edge_dir_path):
     original_sbatch_eq_script_file_path = os.path.join(SCRIPT_DIR_PATH, SLURM_TEMPLATE_DIR_NAME, SBATCH_SCRIPT_NAME)
 
     for state in ['stateA_', 'stateB_']:
-        for phase in ['water', 'protein']:
+        for phase in ['protein', 'water']:
             phase_dir_path = os.path.join(edge_eq_subdir_path, state+phase)
             sbatch_eq_script_file_path = os.path.join(phase_dir_path, SBATCH_SCRIPT_NAME)
 
