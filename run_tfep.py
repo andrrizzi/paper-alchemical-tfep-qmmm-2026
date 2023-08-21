@@ -21,22 +21,21 @@ import os
 import shutil
 import subprocess
 
+import logging
 import MDAnalysis
 import numpy as np
 import pint
+import scipy.stats
 import torch
-import torch.utils.data
 
-from tfep.io.dataset import TrajectoryDataset, TrajectorySubset
-from tfep.io.cache import TFEPCache
-from tfep.loss import BoltzmannKLDivLoss
+import tfep.analysis
+import tfep.io
+import tfep.loss
 from tfep.nn import flows
 from tfep.potentials.mimic import PotentialMiMiC, Cpmd, GmxMdrun, GmxGrompp
 from tfep.utils.cli import SRunLauncher
 from tfep.utils.misc import atom_to_flattened_indices
 from tfep.utils.parallel import ProcessPoolStrategy
-
-# TODO: USE logging MODULE for all the print statements.
 
 
 # =============================================================================
@@ -56,12 +55,41 @@ FEP_SUBDIR_NAME = 'fep'
 
 UNIT = pint.UnitRegistry()
 
+# Configure logging.
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Thermodynamic variable of the simulation.
+TEMPERATURE = 300.0 * UNIT.kelvin
+KT = TEMPERATURE * UNIT.molar_gas_constant
+
+
+# =============================================================================
+# ANALYSIS UTILS
+# =============================================================================
+
+def tfep_estimator(work, dim=-1):
+    n_samples = torch.tensor(work.shape[dim])
+    return - torch.logsumexp(-work - torch.log(n_samples), dim=dim)
+
 
 # =============================================================================
 # UTILS
 # =============================================================================
 
-def atom_indices_from_selection(universe, selection):
+def set_global_relative_node_idx(queue):
+    node_idx = queue.get()
+    SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = node_idx
+
+
+# =============================================================================
+# TFEP MAP
+# =============================================================================
+
+# TODO: MOVE THIS TO TFEP PACKAGE AND TEST (especially _determine_indices).
+# TODO: FIX THE PROBLEM IN _determine_indices ABOUT CONSECUTIVE mapped_indices ASSUMPTION.
+
+def _atom_indices_from_selection(universe, selection):
     """Return None if selection is None."""
     if selection is None:
         return None
@@ -69,92 +97,57 @@ def atom_indices_from_selection(universe, selection):
     return atom_group.ix
 
 
-# =============================================================================
-# ANALYSIS
-# =============================================================================
-
-def tfep(work, axis=-1):
-    # TODO: RATHER THAN CONVERTING BACK AND FORTH TENSOR <-> NUMPY HERE, ADAPT bootstrap() TO WORK DIRECTLY WITH TENSORS.
-    is_numpy = isinstance(work, np.ndarray)
-    # If we need to vectorize the calculation, make sure this is a tensor.
-    if not isinstance(work, torch.Tensor):
-        work = torch.tensor(work)
-    df = - torch.logsumexp(-work, dim=axis)
-    if is_numpy:
-        df = df.detach().numpy()
-    return df
-
-
-def bootstrap(data, statistic, *, vectorized=True, paired=False, axis=0,
-              confidence_level=0.95, n_resamples=9999, batch=None,
-              method='BCa', random_state=None):
-    r"""
-    This is copy-pasted from https://github.com/scipy/scipy/blob/v1.7.1/scipy/stats/_bootstrap.py
-    on Oct 18, 2021 and modified so that the mean of the bootstrap distribution
-    is returned together with standard deviation and CI.
-    """
-    from scipy.stats._bootstrap import (
-        _bootstrap_iv,
-        _bootstrap_resample,
-        _bca_interval,
-        _percentile_along_axis,
-    )
-
-    # Input validation
-    args = _bootstrap_iv(data, statistic, vectorized, paired, axis,
-                         confidence_level, n_resamples, batch, method,
-                         random_state)
-    data, statistic, vectorized, paired, axis = args[:5]
-    confidence_level, n_resamples, batch, method, random_state = args[5:]
-
-    theta_hat_b = []
-
-    batch_nominal = batch or n_resamples
-
-    for k in range(0, n_resamples, batch_nominal):
-        batch_actual = min(batch_nominal, n_resamples-k)
-        # Generate resamples
-        resampled_data = []
-        for sample in data:
-            resample = _bootstrap_resample(sample, n_resamples=batch_actual,
-                                           random_state=random_state)
-            resampled_data.append(resample)
-
-        # Compute bootstrap distribution of statistic
-        theta_hat_b.append(statistic(*resampled_data, axis=-1))
-    theta_hat_b = np.concatenate(theta_hat_b, axis=-1)
-
-    # Calculate percentile interval
-    alpha = (1 - confidence_level)/2
-    if method == 'bca':
-        interval = _bca_interval(data, statistic, axis=-1, alpha=alpha,
-                                 theta_hat_b=theta_hat_b, batch=batch)
-        percentile_fun = _percentile_along_axis
-    else:
-        interval = alpha, 1-alpha
-
-        def percentile_fun(a, q):
-            return np.percentile(a=a, q=q, axis=-1)
-
-    # Calculate confidence interval of statistic
-    ci_l = percentile_fun(theta_hat_b, interval[0]*100)
-    ci_u = percentile_fun(theta_hat_b, interval[1]*100)
-    if method == 'basic':  # see [3]
-        theta_hat = statistic(*data, axis=-1)
-        ci_l, ci_u = 2*theta_hat - ci_u, 2*theta_hat - ci_l
-
-    return dict(
-        confidence_interval=dict(low=ci_l, high=ci_u),
-        standard_deviation=np.std(theta_hat_b, ddof=1, axis=-1),
-        mean=np.mean(theta_hat_b, axis=-1)
-    )
-
-
-# =============================================================================
-# TFEP MAP
-# =============================================================================
-
 class TFEPMap(torch.nn.Module):
+    """Normalizing flow encapsulating best practices for TFEP.
+
+    The flow is a :class:`tfep.nn.flows.MAF` which is wrapped by
+
+    1. :class:`~tfep.nn.flows.PartialFlow` that reduces the number of mapped degrees
+       of freedom.
+    2. A :class:`~tfep.nn.flows.CenteredCentroidFlow` that removes the translational
+       degrees of freedom by centering frame of reference on the first mapped atom.
+    3. A :class:`~tfep.nn.flows.OrientedFlow` that remove the rotational degrees
+       of freedom by fixing the orientation of the frame of reference so that the
+       second mapped atom lies on the z-axis and the third mapped atom on the xy
+       plane.
+
+    The atoms that are not mapped can either be fixed or conditioning. The
+    difference is that the atom coordinates of the second type are passed to the
+    input, and while they are not altered, they affect the output.
+
+    By default, the class selects as conditioning atoms those that are not mapped
+    but are within 3 Angstrom from the mapped atoms for at least 75% of the trajectory.
+    All other atoms are fixed. This default behavior can be overridden, and the
+    selection of the fixed and conditioning atoms can be done using the powerful
+    ``MDAnalysis`` atom selection syntax.
+
+    Parameters
+    ----------
+    universe : MDAnalysis.Universe
+        An MDAnalysis ``Universe`` object encapsulating both the topology and
+        the trajectory. This information is used
+    mapped_atoms_selection : str or None, optional
+        The selection of atoms to be mapped using the MDAnalysis atom selection
+        syntax. If ``None``, then the mapped atoms are defined as all those that
+        are neither fixed nor conditioning. By default the string ``'all'`` is
+        passed and all atoms are mapped.
+    conditioning_atoms_selection : str or None, optional
+        The selection of atoms to be used as conditioning atoms using the MDAnalysis
+        atom selection syntax. If the string ``'auto'`` is passed and all non-mapped
+        atoms that are within 3 Angstrom of the mapped ones for at least 75% of
+        the simulation are defined as conditioning. In this case ``mapped_atoms_selection``
+        cannot be ``None``.
+    fixed_atoms_selection : str, optional
+        The selection of atoms to be used as fixed atoms using the MDAnalysis
+        atom selection syntax. If the string ``'auto'`` is passed the fixed atoms
+        are defined as all atoms that are neither mapped nor conditioning. In
+        this case ``mapped_atoms_selection`` cannot be ``None``.
+    n_maf_layers : int, optional
+        The number of MAF layers.
+    **kwargs
+        Other keyword arguments for the MAF layers.
+
+    """
 
     def __init__(
             self,
@@ -168,20 +161,57 @@ class TFEPMap(torch.nn.Module):
         super().__init__()
 
         # Determine the indices of the conditioning and fixed DOFs.
-        translated_atom_idx, axis_atom_idx, plane_atom_idx, conditioning_indices, fixed_indices = self._determine_indices(
+        translated_atom_idx, axis_atom_idx, plane_atom_idx, mapped_atom_indices, conditioning_indices, fixed_indices = self._determine_indices(
             universe, mapped_atoms_selection, conditioning_atoms_selection, fixed_atoms_selection)
 
         # Determine the number of dofs that go through the MAF flow.
         dimension_in = universe.atoms.n_atoms * 3
         if fixed_indices is not None:
             dimension_in -= len(fixed_indices)
-
         # Remove the translational and rotational DOFs.
         dimension_in -= 6
 
-        # Build flow.
-        flow = self._build_flow(n_maf_layers, dimension_in, conditioning_indices, **kwargs)
+        # Build the MAF flow.
+        flow = self._build_maf_flow(
+            n_maf_layers, dimension_in, conditioning_indices,
+            **kwargs
+        )
 
+        # Fix translational/rotational DOFs and remove fixed indices.
+        self.flow = self._build_partial_flow(
+            flow, translated_atom_idx, axis_atom_idx, plane_atom_idx, fixed_indices)
+
+    def eval(self):
+        super().eval()
+        self.flow.regularization = False
+
+    def forward(self, x):
+        """Return the mapped configuration and log absolute Jacobian."""
+        return self.flow(x)
+
+    def inverse(self, y):
+        """Run the flow in the reversed direction."""
+        return self.flow.inverse(y)
+
+    @classmethod
+    def _build_maf_flow(cls, n_maf_layers, dimension_in, conditioning_indices, **kwargs):
+        # Build MAF layers.
+        maf_layers = []
+        for layer_idx in range(n_maf_layers):
+            even_layer = layer_idx%2 == 0
+            degrees_in = 'input' if even_layer else 'reversed'
+
+            maf_layers.append(flows.MAF(
+                dimension_in,
+                conditioning_indices=conditioning_indices,
+                degrees_in=degrees_in,
+                **kwargs
+            ))
+        return flows.SequentialFlow(*maf_layers)
+
+    @classmethod
+    def _build_partial_flow(cls, flow, translated_atom_idx, axis_atom_idx, plane_atom_idx, fixed_indices):
+        """Encapsulate the flow in layers that map only a subset of the DOFs."""
         # Add rotational invariance.
         flow = flows.OrientedFlow(
             flow,
@@ -203,35 +233,37 @@ class TFEPMap(torch.nn.Module):
                 fixed_indices=fixed_indices
             )
 
-        self.flow = flow
-
-    def forward(self, x):
-        """Return the mapped configuration and log absolute Jacobian."""
-        return self.flow(x)
-
-    def inverse(self, y):
-        return self.flow.inverse(y)
+        return flow
 
     @classmethod
     def _determine_indices(
             cls, universe, mapped_atoms_selection, conditioning_atoms_selection, fixed_atoms_selection):
-        # Determine the conditioning, fixed, and translational degrees of freedom.
-        mapped_atoms_group = None
+        """Return the translational, rotational, conditioning, and fixed degrees of freedom.
 
-        # Check that input parameters are ok.
+        The conditioning, and fixed indices are returned in flattened format
+        (i.e., they refer to the degrees of freedom), while for the others the
+        atom index is returned.
+
+        """
+        # Conditioning and fixed DOFs are determined automatically as all the
+        # atoms that are not mapped, so if they are set to 'auto' mapped_atoms_selection
+        # cannot be None.
         if ((conditioning_atoms_selection == 'auto' or fixed_atoms_selection == 'auto') and
-                    mapped_atoms_selection != 'all'):
-            # We need at least the mapped atoms.
-            if mapped_atoms_selection is None:
-                raise ValueError("Cannot determine automatically conditioning and "
-                                 "fixed indices if 'mapped_atoms_selection' is None.")
+                    mapped_atoms_selection is None):
+            raise ValueError("Cannot determine automatically neither conditioning "
+                             "nor fixed indices if 'mapped_atoms_selection' is None.")
+
+        # Select the AtomGroup with the atoms that must be mapped.
+        if (mapped_atoms_selection != 'all') and (mapped_atoms_selection is not None):
             mapped_atoms_group = universe.select_atoms(mapped_atoms_selection)
+        else:
+            mapped_atoms_group = None
 
         # First determine the conditioning DOFs. The remaining one are fixed.
-        if conditioning_atoms_selection != 'auto':
-            conditioning_indices = atom_indices_from_selection(universe, conditioning_atoms_selection)
-        elif (mapped_atoms_selection == 'all') or (conditioning_atoms_selection is None):
+        if (mapped_atoms_selection == 'all') or (conditioning_atoms_selection is None):
             conditioning_indices = None
+        elif conditioning_atoms_selection != 'auto':
+            conditioning_indices = _atom_indices_from_selection(universe, conditioning_atoms_selection)
         else:
             # We select all atoms that remain within 3 Angstrom to the mapped
             # atoms for at least 75% of the time in the trajectory.
@@ -239,8 +271,8 @@ class TFEPMap(torch.nn.Module):
             atom_group = universe.select_atoms(
                 'around 3 group mapped', updating=True, mapped=mapped_atoms_group)
 
-            # We select up to ~200 frames to speed this up.
-            step = max(1, int(len(universe.trajectory) / 200))
+            # We select up to ~500 frames to speed this up.
+            step = max(1, int(len(universe.trajectory) / 500))
 
             # Count occurrences in which the atoms where close.
             n_frames = 0
@@ -259,22 +291,22 @@ class TFEPMap(torch.nn.Module):
                 conditioning_indices = np.sort(atom_indices[:last_atom_idx])
 
             # Log the selected conditioning atom indices.
-            print('Selected the following conditioning indices:',
-                  str(conditioning_indices.tolist()), flush=True)
+            logger.info('Selected the following conditioning indices: {}'.format(
+                conditioning_indices.tolist()))
 
         # Determine the fixed DOFs.
-        if fixed_atoms_selection != 'auto':
-            fixed_indices = atom_indices_from_selection(universe, fixed_atoms_selection)
+        if mapped_atoms_selection == 'all':
+            fixed_indices = None
+        elif fixed_atoms_selection != 'auto':
+            fixed_indices = _atom_indices_from_selection(universe, fixed_atoms_selection)
 
             # Make sure the indices do not overlap.
             if ((conditioning_indices is not None) and (fixed_indices is not None) and
                         len(set(conditioning_indices).intersection(set(fixed_indices))) > 0):
                 raise ValueError("'conditioning_atoms_selection' and 'fixed_atoms_selection'"
                                  " must not overlap.")
-        elif (mapped_atoms_selection == 'all') or (fixed_atoms_selection is None):
-            fixed_indices = None
         else:
-            # First remove the mapped ones.
+            # First remove the mapped atoms.
             mapped_atom_indices_set = set(mapped_atoms_group.ix)
             fixed_indices = np.array([i for i in range(universe.atoms.n_atoms)
                                       if i not in mapped_atom_indices_set])
@@ -283,10 +315,19 @@ class TFEPMap(torch.nn.Module):
             if conditioning_indices is not None:
                 fixed_indices = np.setdiff1d(fixed_indices, conditioning_indices, assume_unique=True)
 
-        # The mapped atom indices are those that are left.
+            # If after removing the conditioning DOFs there are
+            # no atoms left simply set fixed_indices to None.
+            if len(fixed_indices) == 0:
+                fixed_indices = None
+
+        # Determine the mapped atoms.
         if mapped_atoms_group is not None:
-            mapped_indices = mapped_atoms_group.ix.tolist()
+            # The mapped atoms were selected with the MDAnalysis syntax.
+            mapped_atom_indices = mapped_atoms_group.ix.tolist()
+        elif mapped_atoms_selection == 'all':
+            mapped_atom_indices = list(range(universe.atoms.n_atoms))
         else:
+            # The mapped atom indices are those that are neither fixed nor conditioning.
             all_atoms_set = set(range(universe.atoms.n_atoms))
 
             non_mapped_atoms_set = set()
@@ -295,14 +336,17 @@ class TFEPMap(torch.nn.Module):
             if fixed_indices is not None:
                 non_mapped_atoms_set.update(set(fixed_indices))
 
-            mapped_indices = sorted(all_atoms_set.difference(non_mapped_atoms_set))
+            mapped_atom_indices = sorted(all_atoms_set.difference(non_mapped_atoms_set))
 
         # We arbitrarily pick the atom fixed to remove the translational
         # and rotational degrees of freedom as the first mapped atoms.
-        translated_atom_idx = mapped_indices[0]
-        axis_atom_idx = mapped_indices[1]
-        plane_atom_idx = mapped_indices[2]
-        mapped_indices = mapped_indices[3:]
+        translated_atom_idx = mapped_atom_indices[0]
+        axis_atom_idx = mapped_atom_indices[1]
+        plane_atom_idx = mapped_atom_indices[2]
+
+        # The code below assumes translated, axis, and plane atoms are consecutive.
+        assert axis_atom_idx == translated_atom_idx + 1
+        assert plane_atom_idx == translated_atom_idx + 2
 
         # axis/plane atom indices are relative to the atom indices AFTER
         # the translational degrees of freedom have been removed.
@@ -315,162 +359,196 @@ class TFEPMap(torch.nn.Module):
             first_larger_idx = np.searchsorted(fixed_indices, translated_atom_idx)
             translated_atom_idx -= first_larger_idx
 
-            # TODO: THIS ASSUMES ALL mapped_indices ARE CONSECUTIVE.
+            # TODO: THIS ASSUMES translated/axis/plane_atoms ARE CONSECUTIVE.
             axis_atom_idx -= first_larger_idx
             plane_atom_idx -= first_larger_idx
 
             # Transform from atom to flattened shape.
             fixed_indices = atom_to_flattened_indices(fixed_indices)
 
-        # Finally, the conditioning_indices must point to the indices of the DOFs
-        # AFTER fixed and translational indices have been removed.
+        # The conditioning_indices must point to the indices of the DOFs AFTER
+        # fixed and translational indices have been removed.
         if conditioning_indices is not None:
             # This is array of all the DOFs that are passed to the flow inside PartialFlow.
-            # TODO: THIS ASSUMES ALL mapped_indices ARE CONSECUTIVE AND THUS axis_atom_idx AND plan_atom_idx DON'T CHANGE THE RESULT.
-            concatenated = np.concatenate((conditioning_indices, mapped_indices))
+            # TODO: THIS ASSUMES translated/axis/plane atoms ARE CONSECUTIVE AND THUS axis_atom_idx AND plan_atom_idx DON'T CHANGE THE RESULT.
+            concatenated = np.concatenate((conditioning_indices, mapped_atom_indices[3:]))
             conditioning_indices = np.argsort(np.argsort(concatenated))[:len(conditioning_indices)]
 
             # Transform from atom to flattened shape.
             conditioning_indices = atom_to_flattened_indices(conditioning_indices)
 
-        return translated_atom_idx, axis_atom_idx, plane_atom_idx, conditioning_indices, fixed_indices
-
-    @classmethod
-    def _build_flow(cls, n_maf_layers, dimension_in, conditioning_indices, **kwargs):
-        # Build MAF layers.
-        maf_layers = []
-        for layer_idx in range(n_maf_layers):
-            maf_layers.append(flows.MAF(
-                dimension_in,
-                conditioning_indices=conditioning_indices,
-                **kwargs
-            ))
-        return flows.SequentialFlow(*maf_layers)
+        return translated_atom_idx, axis_atom_idx, plane_atom_idx, mapped_atom_indices, conditioning_indices, fixed_indices
 
 
 # =============================================================================
 # TFEP TRAINER
 # =============================================================================
 
+# TODO: MOVE THIS TO TFEP PACKAGE AND TEST (reproducibility on resuming)
 class TFEPTrainer:
     """
-    Utility class to train a TFEPMap.
+    Utility class to train a normalizing flow map for TFEP.
 
-    Has the following features:
-    - Run the training and cache the potential energies and log Jacobians.
-    - Saving a checkpoint at every step in the same folder used by tfep_cache.
-    - Resuming from a previous checkpoint (even mid-batch).
+    The class offers the following facilities:
+
+    - Running the training loop and saving the potential energies and log Jacobians
+      evaluated for the loss function in a :class:`~tfep.io.TFEPCache`.
+    - Saving checkpoints at each step and flow models at regular intervals.
+    - Resuming from a previous checkpoint, even if in the middle of an epoch.
+
+    By default we place the checkpoints in the same directory used for the tfep
+    cache.
+
+    Parameters
+    ----------
+    flow : torch.nn.Module
+        The normalizing flow to train.
+    potential_energy_func : torch.nn.Module
+        A PyTorch module encapsulating the target potential energy function
+        (e.g. :class:`tfep.potentials.psi4.PotentialPsi4`).
+    kT : float
+        The value of the thermal energy in the same units returned by
+        ``potential_energy_func``.
+    tfep_cache : tfep.io.TFEPCache
+        The database used to cache the potential energies and Jacobians computed
+        during training.
+    checkpoints_dir_path : str, optional
+        The directory where checkpoints and flow models must be saved. If not
+        passed, the directory is placed in the same folder used for ``tfep_cache``.
+    optimizer : torch.optim.Optimizer, optional
+        The optimizer used for the parameter optimization. If not passed a default
+        ``torch.optim.AdamW`` optimizer is used.
+    max_n_epochs : int or None
+        The number of epochs to run. If resuming from an existing checkpoint,
+        this can be None as it is restored from the checkpoint.
+    loss : Callable
+        A loss function taking as input the potentials and log|detJ| (both in
+        units of kT and with shape ``(batch_size,)`` and a batch as returned by
+        the ``data_loader`` and returning the value of the loss function.
+    save_checkpoint_step_interval : int
+        The number of steps between two saved models. On resuming, this is ignored
+        and its value is loaded from the checkpoint.
+    save_model_step_interval : int or None
+        The number of steps between two saved models. On resuming, this is ignored
+        and its value is loaded from the checkpoint. If smaller than 1, only the
+        latest model is saved. Note that this does not control the checkpoint
+        frequency.
 
     """
 
     LATEST_MAP_FILE_NAME = 'latest_map.pth'
     TRAINER_CHECKPOINT_FILE_NAME = 'trainer_checkpoint.pth'
+    DEFAULT_CHECKPOINTS_DIR_NAME = 'checkpoints'
 
     def __init__(
             self,
-            tfep_map,
+            flow,
             potential_energy_func,
+            kT,
             tfep_cache,
-            checkpoints_dir_path,
+            checkpoints_dir_path=None,
             optimizer=None,
+            scheduler=None,
             max_n_epochs=1,
+            loss=None,
+            save_checkpoint_step_interval=1,
             save_model_step_interval=0,
     ):
-        # Mutable default arguments.
-        if optimizer is None:
-            optimizer = torch.optim.Adam(tfep_map.parameters())
-
-        self.tfep_map = tfep_map
+        self.flow = flow
         self.potential_energy_func = potential_energy_func
+        self.kT = kT
         self.tfep_cache = tfep_cache
-        self.checkpoints_dir_path = checkpoints_dir_path
+
+        if checkpoints_dir_path is None:
+            checkpoints_dir_path = self._default_checkpoint_dir_path
+        self.checkpoints_dir_path = os.path.abspath(checkpoints_dir_path)
+
+        if optimizer is None:
+            optimizer = self.create_default_optimizer()
         self.optimizer = optimizer
+
+        self.scheduler = scheduler
         self.max_n_epochs = max_n_epochs
+        self.save_checkpoint_step_interval = save_checkpoint_step_interval
         self.save_model_step_interval = save_model_step_interval
 
         self.current_epoch_idx = 0
         self.current_batch_idx = 0
-        self._loss = BoltzmannKLDivLoss()
+        if loss is None:
+            self._loss = tfep.loss.BoltzmannKLDivLoss()
+        else:
+            self._loss = loss
+        self._base_seed = None
 
-    @classmethod
-    def from_checkpoint(
-            cls,
-            tfep_map,
-            potential_energy_func,
-            tfep_cache,
-            checkpoints_dir_path,
-            optimizer=None,
-            max_n_epochs=None,
-    ):
-        tfep_map_checkpoint_file_path = cls.get_tfep_map_checkpoint_file_path(checkpoints_dir_path)
-        trainer_checkpoint_file_path = cls.get_trainer_checkpoint_file_path(checkpoints_dir_path)
+        # Check if a checkpoint exist.
+        checkpoint_file_path = self.trainer_checkpoint_file_path
+        if os.path.isfile(checkpoint_file_path):
+            logger.info('Resuming from {}'.format(checkpoint_file_path))
+            self._load_checkpoint(max_n_epochs, save_model_step_interval, save_checkpoint_step_interval)
 
-        # Load the tfep_map parameters.
-        tfep_map.load_state_dict(torch.load(tfep_map_checkpoint_file_path))
+    @property
+    def flow_checkpoint_file_path(self):
+        """The path to the file storing the checkpoint for the flow model state."""
+        return os.path.join(self.checkpoints_dir_path, self.LATEST_MAP_FILE_NAME)
 
-        # Load state the trainer state.
-        trainer_state = torch.load(trainer_checkpoint_file_path)
-
-        # Resume optimizer.
-        if optimizer is None:
-            optimizer = torch.optim.Adam(tfep_map.parameters())
-        optimizer.load_state_dict(trainer_state['optimizer'])
-
-        # max_n_epochs overwrites the saved one.
-        if max_n_epochs is None:
-            max_n_epochs = trainer_state['max_n_epochs']
-
-        # Instantiate the trainer and update current epoch/batch.
-        trainer = cls(tfep_map, potential_energy_func, tfep_cache, checkpoints_dir_path, optimizer, max_n_epochs)
-        trainer.current_epoch_idx = trainer_state['current_epoch_idx']
-        trainer.current_batch_idx = trainer_state['current_batch_idx']
-        trainer.save_model_step_interval = trainer_state['save_model_step_interval']
-
-        return trainer
-
-    @classmethod
-    def get_tfep_map_checkpoint_file_path(self, checkpoints_dir_path):
-        return os.path.join(checkpoints_dir_path, self.LATEST_MAP_FILE_NAME)
-
-    @classmethod
-    def get_trainer_checkpoint_file_path(self, checkpoints_dir_path):
-        return os.path.join(checkpoints_dir_path, self.TRAINER_CHECKPOINT_FILE_NAME)
+    @property
+    def trainer_checkpoint_file_path(self):
+        """The path to the file storing the checkpoint for the trainer state."""
+        return os.path.join(self.checkpoints_dir_path, self.TRAINER_CHECKPOINT_FILE_NAME)
 
     def fit(self, data_loader):
+        """Run the training on the given data."""
         # Set training mode.
-        self.tfep_map.train()
+        self.flow.train()
 
         # Create checkpoint directory.
         os.makedirs(self.checkpoints_dir_path, exist_ok=True)
 
-        # If we are resuming, we still load the epochs/batches up to the current
-        # one so that if the same seed was used the experiment was reproducible.
-        # TODO: This doesn't work if a different seed was used. I see these solutions:
-        # TODO:     1) Save and store the seed at each epoch/batch and reuse it (doesn't work if flow has random component).
-        # TODO:     2) Clone dataloader on the subset of dataset_sample_index not yet performed for this epoch (not reproducible, also can't find API for this, although it might be possible with batch_sampler).
-        # TODO:     3) Mix the two: Save and re-seed when you restart so that you can regenerate exactly the same iterations for reproducibility.
+        # It is important to be able resume mid-batch. Both because evaluating QM
+        # potential can be expensive, and also to collect full epochs of these potentials.
+        # To do this, we save the seed used to generate the first epoch, and then
+        # at the i-th epoch we reseed using first_seed+i+1. This way, whatever
+        # random operation happens before or after the DataLoader generates a
+        # permutation does not affect the input.
         n_batches = len(data_loader)
-        for epoch_idx in range(self.max_n_epochs):
+        for epoch_idx in range(self.current_epoch_idx, self.max_n_epochs):
+            # Now reseed for reproducibility of the batch.
+            if self._base_seed is None:
+                self._base_seed = torch.seed()
+            torch.manual_seed(self._base_seed+epoch_idx+1)
+
+            # Go through all batches until we find the current one.
             for batch_idx, batch_data in enumerate(data_loader):
-                # Skip epochs/batches that already ran.
-                if (epoch_idx < self.current_epoch_idx) and (batch_idx < self.current_batch_idx):
+                if batch_idx < self.current_batch_idx:
                     continue
 
                 # Log progress.
-                print(f'Starting epoch {epoch_idx+1}/{self.max_n_epochs}, '
-                      f'batch {batch_idx+1}/{n_batches}', flush=True)
+                logger.info(f'Starting epoch {epoch_idx+1}/{self.max_n_epochs}, '
+                            f'batch {batch_idx+1}/{n_batches}')
 
-                # Propagate and compute potentials and loss.
+                # Forward. Continuous flows also return a regularization term.
                 x = batch_data['positions']
-                box_vectors = batch_data['dimensions'][:,:3]
-                y, log_det_J = self.tfep_map(x)
-                potential_y = self.potential_energy_func(y, box_vectors)
+                y, log_det_J = self.flow(x)
+
+                # Compute potentials and loss.
+                try:
+                    potential_y = self.potential_energy_func(y, batch_data['dimensions'][:,:3])
+                except KeyError:
+                    # There are no box vectors.
+                    potential_y = self.potential_energy_func(y)
+
+                # Convert potentials to units of kT.
+                potential_y = potential_y / self.kT
                 loss = self._loss(potential_y, log_det_J)
 
                 # Backpropagation.
                 self.optimizer.zero_grad()
                 loss.backward()
+
+                # Optimization step.
                 self.optimizer.step()
+                if self.scheduler is not None:
+                    self.scheduler.step(loss)
 
                 # Log potentials.
                 self.tfep_cache.save_train_tensors(
@@ -484,54 +562,158 @@ class TFEPTrainer:
                     batch_idx=batch_idx,
                 )
 
+                # Log loss.
+                self.tfep_cache.save_train_metrics(
+                    tensors={'loss': loss},
+                    epoch_idx=epoch_idx,
+                    batch_idx=batch_idx,
+                )
+
                 # Save checkpoint.
                 self.current_batch_idx += 1
                 if batch_idx == n_batches-1:
                     # Increment epoch idx before saving a checkpoint so that we'll
                     # resume from the next one.
                     self.current_epoch_idx += 1
-                self.save_checkpoint()
+
+                # Save the checkpoint.
+                step_idx = epoch_idx * n_batches + batch_idx
+                if step_idx % self.save_checkpoint_step_interval == 0:
+                    self.save_checkpoint()
 
                 # Save network parameters.
-                if self.save_model_step_interval > 0:
-                    if batch_idx % self.save_model_step_interval == 0:
-                        model_name = f'epoch-{epoch_idx}-batch-{batch_idx}.pth'
-                        model_file_path = os.path.join(self.checkpoints_dir_path, model_name)
-                        torch.save(self.tfep_map.state_dict(), model_file_path)
+                if (self.save_model_step_interval > 0) and (step_idx % self.save_model_step_interval == 0):
+                    model_name = f'epoch-{epoch_idx}-batch-{batch_idx}.pth'
+                    model_file_path = os.path.join(self.checkpoints_dir_path, model_name)
+                    torch.save(self.flow.state_dict(), model_file_path)
 
-        print('Training completed!', flush=True)
+        logger.info('Training completed!')
+
+    def create_default_optimizer(self):
+        """Create the default optimizer (currently AdamW)."""
+        return torch.optim.AdamW(self.flow.parameters())
 
     def save_checkpoint(self):
+        """Save the state of the model and the trainer for later resuming."""
         # Save latest flow separately so that we can simply load it for evaluation.
-        torch.save(self.tfep_map.state_dict(), self._tfep_map_checkpoint_file_path)
+        torch.save(self.flow.state_dict(), self.flow_checkpoint_file_path)
 
         # Trainer and optimizer parameters.
         trainer_checkpoint = {
-            'current_epoch_idx': self.current_epoch_idx,
-            'current_batch_idx': self.current_batch_idx,
+            'optimizer': self.optimizer.state_dict(),
             'max_n_epochs': self.max_n_epochs,
             'save_model_step_interval': self.save_model_step_interval,
-            'optimizer': self.optimizer.state_dict(),
+            'save_checkpoint_step_interval': self.save_checkpoint_step_interval,
+            'current_epoch_idx': self.current_epoch_idx,
+            'current_batch_idx': self.current_batch_idx,
+            'base_seed': self._base_seed,
         }
-        torch.save(trainer_checkpoint, self._trainer_checkpoint_file_path)
+        if self.scheduler is not None:
+            trainer_checkpoint['scheduler'] = self.scheduler.state_dict()
+        torch.save(trainer_checkpoint, self.trainer_checkpoint_file_path)
 
     @property
-    def _tfep_map_checkpoint_file_path(self):
-        return self.get_tfep_map_checkpoint_file_path(self.checkpoints_dir_path)
+    def _default_checkpoint_dir_path(self):
+        """By default we place the checkpoints in the same directory used for the tfep cache."""
+        return os.path.join(os.path.dirname(self.tfep_cache.save_dir_path), self.DEFAULT_CHECKPOINTS_DIR_NAME)
 
-    @property
-    def _trainer_checkpoint_file_path(self):
-        return self.get_trainer_checkpoint_file_path(self.checkpoints_dir_path)
+    def _load_checkpoint(self, max_n_epochs, save_model_step_interval, save_checkpoint_step_interval):
+        """Load the state of the flow, trainer, and optimizer."""
+        # Load the flow parameters.
+        self.flow.load_state_dict(torch.load(self.flow_checkpoint_file_path))
+
+        # Load state the trainer state.
+        trainer_state = torch.load(self.trainer_checkpoint_file_path)
+
+        # Resume optimizer.
+        self.optimizer.load_state_dict(trainer_state['optimizer'])
+
+        # Resume scheduler.
+        if 'scheduler' in trainer_state:
+            self.scheduler.load_state_dict(trainer_state['scheduler'])
+
+        # max_n_epochs passed in __init__ overwrites the saved one.
+        if self.max_n_epochs is None:
+            self.max_n_epochs = trainer_state['max_n_epochs']
+        elif self.max_n_epochs < trainer_state['max_n_epochs']:
+            raise ValueError(f"Passed max_n_epochs={max_n_epochs} but the flow has been "
+                             f"trained already for {trainer_state['max_n_epochs']} epochs")
+
+        # Update attributes that cannot currently be changed on resuming.
+        self.current_epoch_idx = trainer_state['current_epoch_idx']
+        self.current_batch_idx = trainer_state['current_batch_idx']
+        self.save_model_step_interval = trainer_state['save_model_step_interval']
+        self.save_checkpoint_step_interval = trainer_state['save_checkpoint_step_interval']
+        self._base_seed = trainer_state['base_seed']
+
+
+# =============================================================================
+# ANALYSIS
+# =============================================================================
+
+# TODO: MOVE THIS TO TFEP PACKAGE.
+def evaluate_potentials(
+        potential_energy_func,
+        kT,
+        tfep_cache,
+        dataset,
+        batch_size,
+        global_step,
+        flow=None
+):
+    """Evaluate and store the potentials in the cache for all samples in the data loader."""
+    if flow is not None:
+        flow.eval()
+
+    # Check if we have already computed some potentials.
+    current_data = tfep_cache.read_eval_tensors(step_idx=global_step, as_numpy=True)
+    if 'trajectory_sample_index' in current_data:
+        # Identify the indices of the dataset that still needs to be computed.
+        computed_traj_indices_set = set(current_data['trajectory_sample_index'])
+        to_compute_dataset_indices = [i for i, v in enumerate(dataset.trajectory_sample_indices)
+                                      if v not in computed_traj_indices_set]
+
+        # Create a subset of the dataset.
+        dataset = tfep.io.TrajectorySubset(dataset, to_compute_dataset_indices)
+
+    # Create data_loader.
+    data_loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size)
+
+    # Compute all potentials.
+    for batch_idx, batch_data in enumerate(data_loader):
+        logger.info('Starting batch {}/{}'.format(batch_idx+1, len(data_loader)))
+
+        x = batch_data['positions']
+        box_vectors = batch_data['dimensions'][:,:3]
+
+        # Apply map.
+        if flow is not None:
+            x, log_det_J = flow(x)
+
+        # Compute the potential.
+        potentials = potential_energy_func(x, box_vectors)
+
+        # Store units in units of kT.
+        potentials = potentials / kT
+
+        # Store everything in the cache. It doesn't make sense to store
+        # dataset_sample_index here since after resuming and taking a subset
+        # they don't correspond to the indices in the dataset.
+        tensors = {
+            'trajectory_sample_index': batch_data['trajectory_sample_index'],
+            'potential': potentials,
+        }
+        if flow is not None:
+            tensors['log_det_J'] = log_det_J
+
+        tfep_cache.save_eval_tensors(step_idx=global_step, tensors=tensors)
+
+    logger.info('Evaluation completed!')
 
 
 # =============================================================================
 # MAIN
 # =============================================================================
-
-def set_global_relative_node_idx(queue):
-    node_idx = queue.get()
-    SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = node_idx
-
 
 def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
     # This controls whether the MiMiC output folders is deleted.
@@ -575,10 +757,10 @@ def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
 
     # Load the trajectory dataset.
     universe = MDAnalysis.Universe(structure_file_path, trajectory_file_path)
-    dataset = TrajectoryDataset(universe=universe)
+    dataset = tfep.io.TrajectoryDataset(universe=universe)
     dataset.subsample(
         # start=2068.0 * UNIT.picoseconds,  # Used for the 6ns trajectories.
-        start=2050.0 * UNIT.picoseconds,  # Used for the 102ns trajectories.
+        start=2050.0 * UNIT.picoseconds,  # Used for the 1}{02ns trajectories.
     )
 
     # Initialize the data loader.
@@ -640,7 +822,7 @@ def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
     )
 
     # Initialize TFEPCache where to save potential energies.
-    tfep_cache = TFEPCache(save_dir_path=tfep_cache_dir_path, data_loader=data_loader)
+    tfep_cache = tfep.io.TFEPCache(save_dir_path=tfep_cache_dir_path, data_loader=data_loader)
 
     # We use a Queue to associate each Pool process to a node.
     node_indices = multiprocessing.Queue()
@@ -667,9 +849,13 @@ def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
         )
         # potential_energy_func=lambda x, y: torch.ones(len(x))  # TODO: FIX ME
 
+        # Convert kT to the units returned by potential_energy_func.
+        kT = KT.to(potential_energy_func.energy_unit).magnitude
+
         if standard_fep:
             evaluate_potentials(
                 potential_energy_func,
+                kT,
                 tfep_cache,
                 data_loader.dataset,
                 data_loader.batch_size,
@@ -677,36 +863,23 @@ def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
             )
         else:
             # Create the normalizing flow model.
-            model = TFEPMap(
+            flow = TFEPMap(
                 universe=dataset.universe,
                 mapped_atoms_selection='resname MOL',
                 conditioning_atoms_selection=None if phase == 'water' else 'auto',
             )
 
-            # Shared TFEPTrainer options for starting/resuming.
-            trainer_kwargs = dict(
-                tfep_map=model,
+            # Configure trainer.
+            trainer = TFEPTrainer(
+                flow=flow,
                 potential_energy_func=potential_energy_func,
+                kT=kT,
                 tfep_cache=tfep_cache,
-                checkpoints_dir_path=checkpoints_dir_path,
+                # max_n_epochs=4,
+                save_model_step_interval=10,
             )
 
-            # Resume/instantiate trainer.
-            checkpoint_file_path = TFEPTrainer.get_trainer_checkpoint_file_path(checkpoints_dir_path)
-            max_n_epochs = 4  # TODO: FIX ME
-            if os.path.isfile(checkpoint_file_path):
-                trainer = TFEPTrainer.from_checkpoint(
-                    # max_n_epochs=max_n_epochs,  # TODO: FIX ME
-                    **trainer_kwargs
-                )
-            else:
-                trainer = TFEPTrainer(
-                    max_n_epochs=max_n_epochs,
-                    save_model_step_interval=10,
-                    **trainer_kwargs
-                )
-
-            # Train the NN.
+            # Train the network.
             trainer.fit(data_loader)
 
     # Remove working dir path.
@@ -714,55 +887,7 @@ def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
         shutil.rmtree(root_working_dir_path)
 
 
-def evaluate_potentials(potential_energy_func, tfep_cache, dataset, batch_size, global_step, flow=None):
-    """Evaluate and store the potentials in the cache for all samples in the data loader."""
-    if flow is not None:
-        flow.eval()
-
-    # Check if we have already computed some potentials.
-    current_data = tfep_cache.read_eval_tensors(step_idx=global_step, as_numpy=True)
-    if 'trajectory_sample_index' in current_data:
-        # Identify the indices of the dataset that still needs to be computed.
-        computed_traj_indices_set = set(current_data['trajectory_sample_index'])
-        to_compute_dataset_indices = [i for i, v in enumerate(dataset.trajectory_sample_indices)
-                                      if v not in computed_traj_indices_set]
-
-        # Create a subset of the dataset.
-        dataset = TrajectorySubset(dataset, to_compute_dataset_indices)
-
-    # Create data_loader.
-    data_loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size)
-
-    # Compute all potentials.
-    for batch_idx, batch_data in enumerate(data_loader):
-        print('Starting batch {}/{}'.format(batch_idx+1, len(data_loader)), flush=True)
-
-        x = batch_data['positions']
-        box_vectors = batch_data['dimensions'][:,:3]
-
-        # Apply map.
-        if flow is not None:
-            x, log_det_J = flow(x)
-
-        # Compute the potential.
-        potentials = potential_energy_func(x, box_vectors)
-
-        # Store everything in the cache. It doesn't make sense to store
-        # dataset_sample_index here since after resuming and taking a subset
-        # they don't correspond to the indices in the dataset.
-        tensors = {
-            'trajectory_sample_index': batch_data['trajectory_sample_index'],
-            'potential': potentials,
-        }
-        if flow is not None:
-            tensors['log_det_J'] = log_det_J
-
-        tfep_cache.save_eval_tensors(step_idx=global_step, tensors=tensors)
-
-    print('Evaluation completed!', flush=True)
-
-
-def run_fep_analysis(edge, phase, state, repeat_idx, standard_fep=False):
+def run_tfep_analysis(edge, phase, state, repeat_idx, standard_fep=False):
     """Compute the free energy."""
     ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
     gmx_energy_potential_idx = 10  # Index selecting "Potential" with gmx energy.
@@ -802,50 +927,89 @@ def run_fep_analysis(edge, phase, state, repeat_idx, standard_fep=False):
     )
 
     # Read the data in the cache.
-    tfep_cache = TFEPCache(tfep_cache_dir_path)
+    tfep_cache = tfep.io.TFEPCache(tfep_cache_dir_path)
     if standard_fep:
         data = tfep_cache.read_eval_tensors(step_idx=0, sort_by='trajectory_sample_index', remove_nans='potential')
     else:
-        data = tfep_cache.read_train_tensors(epoch_idx=2, remove_nans='potential')
+        data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
     # Read all the reference energies.
     trajectory_indices = data['trajectory_sample_index'].tolist()
-    ref_energies = torch.empty_like(data['potential'])
+    data['ref_potential'] = torch.empty_like(data['potential'])
     for i, ts in enumerate(universe.trajectory[trajectory_indices]):
-        ref_energies[i] = ts.aux['ref_energy'][ref_energy_col_idx]
+        data['ref_potential'][i] = ts.aux['ref_energy'][ref_energy_col_idx]
+
+    # log_det_Js are stored in in units of kT.
+    kT = KT.to(UNIT.kJ/UNIT.mol).magnitude
+
+    target_potentials = data['potential']
+    ref_potentials = data['ref_potential']
+    if standard_fep:
+        mapped_potentials = target_potentials
+    else:
+        mapped_potentials = target_potentials - data['log_det_J'] * kT
 
     # Log so that we now how many energy calculations have not converged.
-    print('Found', len(trajectory_indices), 'valid samples to compute the DF.')
+    print('Found', len(target_potentials), 'valid samples to compute the DF.')
 
     # Compute the generalized work.
-    if standard_fep:
-        work = data['potential'] - ref_energies
-    else:
-        work = data['potential'] - data['log_det_J'] - ref_energies
+    work = mapped_potentials - ref_potentials
 
-    # Compute the statistic with the whole dataset.
-    result = {'true': tfep(work)}
+    # Compute the free energy and work statistics with the whole dataset.
+    df = tfep_estimator(work)
+    potential_err = work - df
+    rmse = torch.sqrt((potential_err**2).mean())
+    mae = torch.abs(potential_err).mean()
+    slope, intercept, r_value, p_value, std_err = scipy.stats.linregress(
+        ref_potentials.detach().numpy(), mapped_potentials.detach().numpy())
 
-    # bootstrap() expects a 2D array of data.
-    work = work.unsqueeze(dim=0)
+    result = {
+        'df': {'true': df},  # There will be also bootstrap statistics here.
+        'slope': slope,
+        'intercept': intercept,
+        'r_value': r_value,
+        'r_value**2': r_value**2,
+        'rmse': rmse,
+        'mae': mae,
+        'std target': torch.std(target_potentials),
+        'std mapped': torch.std(mapped_potentials),
+        'std reference': torch.std(ref_potentials),
+        'std work': torch.std(work),
+    }
 
     # Bootstrap.
-    result.update(bootstrap(
+    result['bootstrap_sample_size'] = [10, 20, 50, 100, 200, 500, 1000, len(work)]
+    result['df']['bootstrap'] = tfep.analysis.bootstrap(
         data=work,
-        statistic=tfep,
-        vectorized=True,
-        n_resamples=2000,
-        axis=-1,
-    ))
+        statistic=tfep_estimator,
+        n_resamples=5000,
+        bootstrap_sample_size=result['bootstrap_sample_size']
+    )
 
-    # Convert all tensors to lists before serializing.
-    for k, v in result.items():
-        try:
-            result[k] = v.tolist()
-        except AttributeError:
-            pass
+    # Convert all tensors to lists/floats using recursion before serializing.
+    def tensor_to_python(_x):
+        if isinstance(_x, dict):
+            for k, v in _x.items():
+                _x[k] = tensor_to_python(v)
+        elif isinstance(_x, list):
+            for i, v in enumerate(_x):
+                _x[i] = tensor_to_python(v)
+        else:
+            try:
+                _x = _x.tolist()
+            except AttributeError:
+                pass
+        return _x
+
+    result = tensor_to_python(result)
+
+    from pprint import pprint
+    print('\nstandard_fep =', standard_fep)
+    pprint(result)
+    print()
 
     # Save everything on disk.
+    os.makedirs(tfep_cache_dir_path, exist_ok=True)
     with open(os.path.join(tfep_cache_dir_path, 'analysis.json'), 'w') as f:
         json.dump(result, f)
 
@@ -875,6 +1039,6 @@ if __name__ == '__main__':
     del args.compute_df
 
     if compute_df:
-        run_fep_analysis(**vars(args))
+        run_tfep_analysis(**vars(args))
     else:
         train_and_eval(**vars(args))
