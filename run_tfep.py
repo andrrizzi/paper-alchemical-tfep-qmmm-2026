@@ -15,12 +15,17 @@ Run TFEP on the alchemical calculations.
 # =============================================================================
 
 import collections
+from collections.abc import Sequence
+import contextlib
+import glob
 import json
 import multiprocessing
 import os
 import shutil
 import subprocess
+from typing import Optional
 
+import lightning
 import logging
 import MDAnalysis
 import numpy as np
@@ -28,36 +33,50 @@ import pint
 import scipy.stats
 import torch
 
+from tfep.app import MixedMAFMap
 import tfep.analysis
 import tfep.io
 import tfep.loss
-from tfep.nn import flows
 from tfep.potentials.mimic import PotentialMiMiC, Cpmd, GmxMdrun, GmxGrompp
 from tfep.utils.cli import SRunLauncher
-from tfep.utils.misc import atom_to_flattened_indices
-from tfep.utils.parallel import ProcessPoolStrategy
+from tfep.utils.parallel import ProcessPoolStrategy, SerialStrategy
 
 
 # =============================================================================
 # GLOBAL CONFIGURATION
 # =============================================================================
 
-# Various hardcoded paths and directory names.
-GMX = 'gmx_mpi_d'
-SCRIPT_DIR_PATH = os.path.dirname(os.path.realpath(__file__))
-
-EQ_SUBDIR_NAME = 'eq'
-MIMIC_DIR_NAME = 'mimic'
-SETUP_SUBDIR_NAME = 'setup'
-TOP_SUBDIR_NAME = 'topology'
-TFEP_SUBDIR_NAME = 'tfep'
-FEP_SUBDIR_NAME = 'fep'
-
-UNIT = pint.UnitRegistry()
-
 # Configure logging.
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Various hardcoded paths and directory names.
+GMX = 'gmx_mpi_d'
+
+# Path to this script.
+SCRIPT_DIR_PATH = os.path.dirname(os.path.realpath(__file__))
+
+# Contain all MD and TFEP output for an edge.
+EDGE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_{edge}')
+
+# Include gromacs topology files for the edge.
+TOPOLOGY_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'topology')
+
+# Equilibrium MD data for a given edge, state, phase, and repeat.
+SIMULATION_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'eq', 'state{state}_{phase}', 'repeat-{repeat_idx}')
+
+# Holds GROMACS mdp file (which are the same for all systems) used by MiMiC.
+MIMIC_MDP_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'mimic')
+
+# Holds the CPMD input and index files for a given edge, state, and phase.
+MIMIC_INPUT_DIR_PATH = os.path.join(MIMIC_MDP_DIR_PATH, 'p38', 'edge_{edge}', 'state{state}_{phase}')
+
+# Root directory where the TFEP output is saved.
+ROOT_TFEP_OUTPUT_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'tfep', 'state{state}_{phase}')
+ROOT_TFEP_OUTPUT_DIR_PATH_DEBUG = os.path.join(EDGE_DIR_PATH, 'tfep-debug', 'state{state}_{phase}')
+
+# Global unit registry.
+UNIT = pint.UnitRegistry()
 
 # Thermodynamic variable of the simulation.
 TEMPERATURE = 300.0 * UNIT.kelvin
@@ -65,745 +84,299 @@ KT = TEMPERATURE * UNIT.molar_gas_constant
 
 
 # =============================================================================
-# ANALYSIS UTILS
-# =============================================================================
-
-def tfep_estimator(work, dim=-1):
-    n_samples = torch.tensor(work.shape[dim])
-    return - torch.logsumexp(-work - torch.log(n_samples), dim=dim)
-
-
-# =============================================================================
-# UTILS
+# PARALLELIZATION UTILS
 # =============================================================================
 
 def set_global_relative_node_idx(queue):
+    """Used to assign a node index to each parallel process running MiMiC."""
     node_idx = queue.get()
     SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = node_idx
+
+
+@contextlib.contextmanager
+def create_parallelization_strategy(n_nodes, batch_size, serial=False):
+    """Used to seamlessly handle Pool and Serial parallelization strategies."""
+    if serial:
+        yield SerialStrategy()
+    else:
+        # We use a Queue to associate each Pool process to a node.
+        node_indices = multiprocessing.Queue()
+        for node_idx in range(n_nodes):
+            node_indices.put(node_idx)
+
+        # Create a pool of parallel processes that will launch several instances of MiMiC.
+        with multiprocessing.Pool(batch_size, initializer=set_global_relative_node_idx, initargs=(node_indices,)) as pool:
+            yield ProcessPoolStrategy(pool)
 
 
 # =============================================================================
 # TFEP MAP
 # =============================================================================
 
-# TODO: MOVE THIS TO TFEP PACKAGE AND TEST (especially _determine_indices).
-# TODO: FIX THE PROBLEM IN _determine_indices ABOUT CONSECUTIVE mapped_indices ASSUMPTION.
+def find_close_stable_atoms(
+        central_atoms_selection: str,
+        universe: MDAnalysis.Universe,
+        max_n_frames: Optional[int],
+        distance_threshold: pint.Quantity = 3. * UNIT.angstrom,
+        stability_threshold: float = 0.75,
+) -> torch.Tensor:
+    """Return the indices of the atoms that are stably close to other atoms.
 
-def _atom_indices_from_selection(universe, selection):
-    """Return None if selection is None."""
-    if selection is None:
-        return None
-    atom_group = universe.select_atoms(selection)
-    return atom_group.ix
-
-
-class TFEPMap(torch.nn.Module):
-    """Normalizing flow encapsulating best practices for TFEP.
-
-    The flow is a :class:`tfep.nn.flows.MAF` which is wrapped by
-
-    1. :class:`~tfep.nn.flows.PartialFlow` that reduces the number of mapped degrees
-       of freedom.
-    2. A :class:`~tfep.nn.flows.CenteredCentroidFlow` that removes the translational
-       degrees of freedom by centering frame of reference on the first mapped atom.
-    3. A :class:`~tfep.nn.flows.OrientedFlow` that remove the rotational degrees
-       of freedom by fixing the orientation of the frame of reference so that the
-       second mapped atom lies on the z-axis and the third mapped atom on the xy
-       plane.
-
-    The atoms that are not mapped can either be fixed or conditioning. The
-    difference is that the atom coordinates of the second type are passed to the
-    input, and while they are not altered, they affect the output.
-
-    By default, the class selects as conditioning atoms those that are not mapped
-    but are within 3 Angstrom from the mapped atoms for at least 75% of the trajectory.
-    All other atoms are fixed. This default behavior can be overridden, and the
-    selection of the fixed and conditioning atoms can be done using the powerful
-    ``MDAnalysis`` atom selection syntax.
+    These are selected as the atoms that are within distance_threshold Angstrom
+    from any of the central atoms for at least stability_threshold% of the
+    trajectory.
 
     Parameters
     ----------
+    central_atoms_selection : str
+        The MDAnalysis selection string for the central atoms.
     universe : MDAnalysis.Universe
-        An MDAnalysis ``Universe`` object encapsulating both the topology and
-        the trajectory. This information is used
-    mapped_atoms_selection : str or None, optional
-        The selection of atoms to be mapped using the MDAnalysis atom selection
-        syntax. If ``None``, then the mapped atoms are defined as all those that
-        are neither fixed nor conditioning. By default the string ``'all'`` is
-        passed and all atoms are mapped.
-    conditioning_atoms_selection : str or None, optional
-        The selection of atoms to be used as conditioning atoms using the MDAnalysis
-        atom selection syntax. If the string ``'auto'`` is passed and all non-mapped
-        atoms that are within 3 Angstrom of the mapped ones for at least 75% of
-        the simulation are defined as conditioning. In this case ``mapped_atoms_selection``
-        cannot be ``None``.
-    fixed_atoms_selection : str, optional
-        The selection of atoms to be used as fixed atoms using the MDAnalysis
-        atom selection syntax. If the string ``'auto'`` is passed the fixed atoms
-        are defined as all atoms that are neither mapped nor conditioning. In
-        this case ``mapped_atoms_selection`` cannot be ``None``.
-    n_maf_layers : int, optional
-        The number of MAF layers.
-    **kwargs
-        Other keyword arguments for the MAF layers.
+        The MDAnalysis Universe object holding the trajectory.
+    max_n_frames : int or None
+        Maximum number of frames to read from the trajectory to determine the
+        stability of the atoms.
+    distance_threshold : pint.Quantity, optional
+        The distance threshold to be considered neighbor atoms.
+    stability_threshold : float, optional
+        A number between 0.0 and 1.0 representing the percentage of the frames
+        in which the atom should be close to any mapped atom to be included in
+        the conditioning atoms.
+
+    Returns
+    -------
+    indices : torch.Tensor
+        The indices (0-based) of the atoms.
 
     """
+    distance_threshold_angstrom = distance_threshold.to(UNIT.angstrom).magnitude
+
+    # Select atoms that are close (within 3 Angstrom) to the mapped atoms.
+    central_atoms_group = universe.select_atoms(central_atoms_selection)
+    neighbor_atom_group = universe.select_atoms(
+        f'around {distance_threshold_angstrom} group central',
+        updating=True, central=central_atoms_group,
+    )
+
+    # We select up to ~500 frames to speed this up.
+    step = max(1, int(len(universe.trajectory) / 500))
+
+    # Count occurrences in which the atoms where close.
+    n_frames = 0
+    atom_counts = collections.Counter()
+    for ts in universe.trajectory[::step]:
+        atom_counts.update(neighbor_atom_group.ix)
+        n_frames += 1
+
+    # Select the ones staying closed to the mapped for at least 75% of the time.
+    atom_indices, atom_counts = zip(*atom_counts.most_common())
+    atom_counts = np.array(atom_counts) / n_frames
+    last_atom_idx = np.searchsorted(-atom_counts, -stability_threshold)
+
+    if last_atom_idx == 0:
+        indices = None
+    else:
+        indices = np.sort(atom_indices[:last_atom_idx])
+
+    return torch.tensor(indices)
+
+
+class TFEPMap(MixedMAFMap):
+    """Extend MixedMAFMap to automatically determine conditioning and origin/axes atoms."""
+
+    MAPPED_ATOMS_SELECTION = 'resname MOL'
 
     def __init__(
             self,
-            universe,
-            mapped_atoms_selection='all',
-            conditioning_atoms_selection='auto',
-            fixed_atoms_selection='auto',
-            n_maf_layers=4,
-            **kwargs
+            potential_energy_func: torch.nn.Module,
+            topology_file_path: str,
+            coordinates_file_path: str | Sequence[str],
+            batch_size: int,
+            tfep_logger_dir_path: str,
     ):
-        super().__init__()
+        """Constructor.
 
-        # Determine the indices of the conditioning and fixed DOFs.
-        translated_atom_idx, axis_atom_idx, plane_atom_idx, mapped_atom_indices, conditioning_indices, fixed_indices = self._determine_indices(
-            universe, mapped_atoms_selection, conditioning_atoms_selection, fixed_atoms_selection)
-
-        # Determine the number of dofs that go through the MAF flow.
-        dimension_in = universe.atoms.n_atoms * 3
-        if fixed_indices is not None:
-            dimension_in -= len(fixed_indices)
-        # Remove the translational and rotational DOFs.
-        dimension_in -= 6
-
-        # Build the MAF flow.
-        flow = self._build_maf_flow(
-            n_maf_layers, dimension_in, conditioning_indices,
-            **kwargs
-        )
-
-        # Fix translational/rotational DOFs and remove fixed indices.
-        self.flow = self._build_partial_flow(
-            flow, translated_atom_idx, axis_atom_idx, plane_atom_idx, fixed_indices)
-
-    def eval(self):
-        super().eval()
-        self.flow.regularization = False
-
-    def forward(self, x):
-        """Return the mapped configuration and log absolute Jacobian."""
-        return self.flow(x)
-
-    def inverse(self, y):
-        """Run the flow in the reversed direction."""
-        return self.flow.inverse(y)
-
-    @classmethod
-    def _build_maf_flow(cls, n_maf_layers, dimension_in, conditioning_indices, **kwargs):
-        # Build MAF layers.
-        maf_layers = []
-        for layer_idx in range(n_maf_layers):
-            even_layer = layer_idx%2 == 0
-            degrees_in = 'input' if even_layer else 'reversed'
-
-            maf_layers.append(flows.MAF(
-                dimension_in,
-                conditioning_indices=conditioning_indices,
-                degrees_in=degrees_in,
-                **kwargs
-            ))
-        return flows.SequentialFlow(*maf_layers)
-
-    @classmethod
-    def _build_partial_flow(cls, flow, translated_atom_idx, axis_atom_idx, plane_atom_idx, fixed_indices):
-        """Encapsulate the flow in layers that map only a subset of the DOFs."""
-        # Add rotational invariance.
-        flow = flows.OrientedFlow(
-            flow,
-            axis_point_idx=axis_atom_idx,
-            plane_point_idx=plane_atom_idx,
-        )
-
-        # Add translational invariance.
-        flow = flows.CenteredCentroidFlow(
-            flow,
-            space_dimension=3,
-            subset_point_indices=[translated_atom_idx],
-        )
-
-        # Fix degrees of freedom.
-        if fixed_indices is not None:
-            flow = flows.PartialFlow(
-                flow,
-                fixed_indices=fixed_indices
-            )
-
-        return flow
-
-    @classmethod
-    def _determine_indices(
-            cls, universe, mapped_atoms_selection, conditioning_atoms_selection, fixed_atoms_selection):
-        """Return the translational, rotational, conditioning, and fixed degrees of freedom.
-
-        The conditioning, and fixed indices are returned in flattened format
-        (i.e., they refer to the degrees of freedom), while for the others the
-        atom index is returned.
+        Parameters
+        ----------
+        potential_energy_func : torch.nn.Module
+            A PyTorch module encapsulating the target potential energy function.
+        topology_file_path : str
+            The path to the topology file. The file can be in `any format supported
+            by MDAnalysis <https://docs.mdanalysis.org/stable/documentation_pages/topology/init.html#supported-topology-formats>`__
+            which is automatically detected from the file extension.
+        coordinates_file_path : str or Sequence[str]
+            The path(s) to the trajectory file(s). If a sequence of files is given,
+            the trajectories are concatenated into a single large dataset. The
+            file(s) can be in `any format supported by MDAnalysis <https://docs.mdanalysis.org/stable/documentation_pages/coordinates/init.html#id2>`__
+            which is automatically detected from the file extension.
+        batch_size : int, optional
+            The batch size.
+        tfep_logger_dir_path : str, optional
+            The path where to save TFEP-related information (potential energies,
+            sample indices, etc.).
 
         """
-        # Conditioning and fixed DOFs are determined automatically as all the
-        # atoms that are not mapped, so if they are set to 'auto' mapped_atoms_selection
-        # cannot be None.
-        if ((conditioning_atoms_selection == 'auto' or fixed_atoms_selection == 'auto') and
-                    mapped_atoms_selection is None):
-            raise ValueError("Cannot determine automatically neither conditioning "
-                             "nor fixed indices if 'mapped_atoms_selection' is None.")
-
-        # Select the AtomGroup with the atoms that must be mapped.
-        if (mapped_atoms_selection != 'all') and (mapped_atoms_selection is not None):
-            mapped_atoms_group = universe.select_atoms(mapped_atoms_selection)
-        else:
-            mapped_atoms_group = None
-
-        # First determine the conditioning DOFs. The remaining one are fixed.
-        if (mapped_atoms_selection == 'all') or (conditioning_atoms_selection is None):
-            conditioning_indices = None
-        elif conditioning_atoms_selection != 'auto':
-            conditioning_indices = _atom_indices_from_selection(universe, conditioning_atoms_selection)
-        else:
-            # We select all atoms that remain within 3 Angstrom to the mapped
-            # atoms for at least 75% of the time in the trajectory.
-            atom_counts = collections.Counter()
-            atom_group = universe.select_atoms(
-                'around 3 group mapped', updating=True, mapped=mapped_atoms_group)
-
-            # We select up to ~500 frames to speed this up.
-            step = max(1, int(len(universe.trajectory) / 500))
-
-            # Count occurrences in which the atoms where close.
-            n_frames = 0
-            for ts in universe.trajectory[::step]:
-                atom_counts.update(atom_group.ix)
-                n_frames += 1
-
-            # Select the ones staying closed to the mapped for at least 75% of the time.
-            atom_indices, atom_counts = zip(*atom_counts.most_common())
-            atom_counts = np.array(atom_counts) / n_frames
-            last_atom_idx = np.searchsorted(-atom_counts, -0.75)
-
-            if last_atom_idx == 0:
-                conditioning_indices = None
-            else:
-                conditioning_indices = np.sort(atom_indices[:last_atom_idx])
-
-            # Log the selected conditioning atom indices.
-            logger.info('Selected the following conditioning indices: {}'.format(
-                conditioning_indices.tolist()))
-
-        # Determine the fixed DOFs.
-        if mapped_atoms_selection == 'all':
-            fixed_indices = None
-        elif fixed_atoms_selection != 'auto':
-            fixed_indices = _atom_indices_from_selection(universe, fixed_atoms_selection)
-
-            # Make sure the indices do not overlap.
-            if ((conditioning_indices is not None) and (fixed_indices is not None) and
-                        len(set(conditioning_indices).intersection(set(fixed_indices))) > 0):
-                raise ValueError("'conditioning_atoms_selection' and 'fixed_atoms_selection'"
-                                 " must not overlap.")
-        else:
-            # First remove the mapped atoms.
-            mapped_atom_indices_set = set(mapped_atoms_group.ix)
-            fixed_indices = np.array([i for i in range(universe.atoms.n_atoms)
-                                      if i not in mapped_atom_indices_set])
-
-            # Now remove conditioning.
-            if conditioning_indices is not None:
-                fixed_indices = np.setdiff1d(fixed_indices, conditioning_indices, assume_unique=True)
-
-            # If after removing the conditioning DOFs there are
-            # no atoms left simply set fixed_indices to None.
-            if len(fixed_indices) == 0:
-                fixed_indices = None
-
-        # Determine the mapped atoms.
-        if mapped_atoms_group is not None:
-            # The mapped atoms were selected with the MDAnalysis syntax.
-            mapped_atom_indices = mapped_atoms_group.ix.tolist()
-        elif mapped_atoms_selection == 'all':
-            mapped_atom_indices = list(range(universe.atoms.n_atoms))
-        else:
-            # The mapped atom indices are those that are neither fixed nor conditioning.
-            all_atoms_set = set(range(universe.atoms.n_atoms))
-
-            non_mapped_atoms_set = set()
-            if conditioning_indices is not None:
-                non_mapped_atoms_set.update(set(conditioning_indices))
-            if fixed_indices is not None:
-                non_mapped_atoms_set.update(set(fixed_indices))
-
-            mapped_atom_indices = sorted(all_atoms_set.difference(non_mapped_atoms_set))
-
-        # We arbitrarily pick the atom fixed to remove the translational
-        # and rotational degrees of freedom as the first mapped atoms.
-        translated_atom_idx = mapped_atom_indices[0]
-        axis_atom_idx = mapped_atom_indices[1]
-        plane_atom_idx = mapped_atom_indices[2]
-
-        # The code below assumes translated, axis, and plane atoms are consecutive.
-        assert axis_atom_idx == translated_atom_idx + 1
-        assert plane_atom_idx == translated_atom_idx + 2
-
-        # axis/plane atom indices are relative to the atom indices AFTER
-        # the translational degrees of freedom have been removed.
-        axis_atom_idx -= 1
-        plane_atom_idx -= 1
-
-        # The constrained atom indices are relative to the atom indices AFTER
-        # the fixed indices have been removed.
-        if fixed_indices is not None:
-            first_larger_idx = np.searchsorted(fixed_indices, translated_atom_idx)
-            translated_atom_idx -= first_larger_idx
-
-            # TODO: THIS ASSUMES translated/axis/plane_atoms ARE CONSECUTIVE.
-            axis_atom_idx -= first_larger_idx
-            plane_atom_idx -= first_larger_idx
-
-            # Transform from atom to flattened shape.
-            fixed_indices = atom_to_flattened_indices(fixed_indices)
-
-        # The conditioning_indices must point to the indices of the DOFs AFTER
-        # fixed and translational indices have been removed.
-        if conditioning_indices is not None:
-            # This is array of all the DOFs that are passed to the flow inside PartialFlow.
-            # TODO: THIS ASSUMES translated/axis/plane atoms ARE CONSECUTIVE AND THUS axis_atom_idx AND plan_atom_idx DON'T CHANGE THE RESULT.
-            concatenated = np.concatenate((conditioning_indices, mapped_atom_indices[3:]))
-            conditioning_indices = np.argsort(np.argsort(concatenated))[:len(conditioning_indices)]
-
-            # Transform from atom to flattened shape.
-            conditioning_indices = atom_to_flattened_indices(conditioning_indices)
-
-        return translated_atom_idx, axis_atom_idx, plane_atom_idx, mapped_atom_indices, conditioning_indices, fixed_indices
-
-
-# =============================================================================
-# TFEP TRAINER
-# =============================================================================
-
-# TODO: MOVE THIS TO TFEP PACKAGE AND TEST (reproducibility on resuming)
-class TFEPTrainer:
-    """
-    Utility class to train a normalizing flow map for TFEP.
-
-    The class offers the following facilities:
-
-    - Running the training loop and saving the potential energies and log Jacobians
-      evaluated for the loss function in a :class:`~tfep.io.TFEPCache`.
-    - Saving checkpoints at each step and flow models at regular intervals.
-    - Resuming from a previous checkpoint, even if in the middle of an epoch.
-
-    By default we place the checkpoints in the same directory used for the tfep
-    cache.
-
-    Parameters
-    ----------
-    flow : torch.nn.Module
-        The normalizing flow to train.
-    potential_energy_func : torch.nn.Module
-        A PyTorch module encapsulating the target potential energy function
-        (e.g. :class:`tfep.potentials.psi4.PotentialPsi4`).
-    kT : float
-        The value of the thermal energy in the same units returned by
-        ``potential_energy_func``.
-    tfep_cache : tfep.io.TFEPCache
-        The database used to cache the potential energies and Jacobians computed
-        during training.
-    checkpoints_dir_path : str, optional
-        The directory where checkpoints and flow models must be saved. If not
-        passed, the directory is placed in the same folder used for ``tfep_cache``.
-    optimizer : torch.optim.Optimizer, optional
-        The optimizer used for the parameter optimization. If not passed a default
-        ``torch.optim.AdamW`` optimizer is used.
-    max_n_epochs : int or None
-        The number of epochs to run. If resuming from an existing checkpoint,
-        this can be None as it is restored from the checkpoint.
-    loss : Callable
-        A loss function taking as input the potentials and log|detJ| (both in
-        units of kT and with shape ``(batch_size,)`` and a batch as returned by
-        the ``data_loader`` and returning the value of the loss function.
-    save_checkpoint_step_interval : int
-        The number of steps between two saved models. On resuming, this is ignored
-        and its value is loaded from the checkpoint.
-    save_model_step_interval : int or None
-        The number of steps between two saved models. On resuming, this is ignored
-        and its value is loaded from the checkpoint. If smaller than 1, only the
-        latest model is saved. Note that this does not control the checkpoint
-        frequency.
-
-    """
-
-    LATEST_MAP_FILE_NAME = 'latest_map.pth'
-    TRAINER_CHECKPOINT_FILE_NAME = 'trainer_checkpoint.pth'
-    DEFAULT_CHECKPOINTS_DIR_NAME = 'checkpoints'
-
-    def __init__(
-            self,
-            flow,
-            potential_energy_func,
-            kT,
-            tfep_cache,
-            checkpoints_dir_path=None,
-            optimizer=None,
-            scheduler=None,
-            max_n_epochs=1,
-            loss=None,
-            save_checkpoint_step_interval=1,
-            save_model_step_interval=0,
-    ):
-        self.flow = flow
-        self.potential_energy_func = potential_energy_func
-        self.kT = kT
-        self.tfep_cache = tfep_cache
-
-        if checkpoints_dir_path is None:
-            checkpoints_dir_path = self._default_checkpoint_dir_path
-        self.checkpoints_dir_path = os.path.abspath(checkpoints_dir_path)
-
-        if optimizer is None:
-            optimizer = self.create_default_optimizer()
-        self.optimizer = optimizer
-
-        self.scheduler = scheduler
-        self.max_n_epochs = max_n_epochs
-        self.save_checkpoint_step_interval = save_checkpoint_step_interval
-        self.save_model_step_interval = save_model_step_interval
-
-        self.current_epoch_idx = 0
-        self.current_batch_idx = 0
-        if loss is None:
-            self._loss = tfep.loss.BoltzmannKLDivLoss()
-        else:
-            self._loss = loss
-        self._base_seed = None
-
-        # Check if a checkpoint exist.
-        checkpoint_file_path = self.trainer_checkpoint_file_path
-        if os.path.isfile(checkpoint_file_path):
-            logger.info('Resuming from {}'.format(checkpoint_file_path))
-            self._load_checkpoint(max_n_epochs, save_model_step_interval, save_checkpoint_step_interval)
-
-    @property
-    def flow_checkpoint_file_path(self):
-        """The path to the file storing the checkpoint for the flow model state."""
-        return os.path.join(self.checkpoints_dir_path, self.LATEST_MAP_FILE_NAME)
-
-    @property
-    def trainer_checkpoint_file_path(self):
-        """The path to the file storing the checkpoint for the trainer state."""
-        return os.path.join(self.checkpoints_dir_path, self.TRAINER_CHECKPOINT_FILE_NAME)
-
-    def fit(self, data_loader):
-        """Run the training on the given data."""
-        # Set training mode.
-        self.flow.train()
-
-        # Create checkpoint directory.
-        os.makedirs(self.checkpoints_dir_path, exist_ok=True)
-
-        # It is important to be able resume mid-batch. Both because evaluating QM
-        # potential can be expensive, and also to collect full epochs of these potentials.
-        # To do this, we save the seed used to generate the first epoch, and then
-        # at the i-th epoch we reseed using first_seed+i+1. This way, whatever
-        # random operation happens before or after the DataLoader generates a
-        # permutation does not affect the input.
-        n_batches = len(data_loader)
-        for epoch_idx in range(self.current_epoch_idx, self.max_n_epochs):
-            # Now reseed for reproducibility of the batch.
-            if self._base_seed is None:
-                self._base_seed = torch.seed()
-            torch.manual_seed(self._base_seed+epoch_idx+1)
-
-            # Go through all batches until we find the current one.
-            for batch_idx, batch_data in enumerate(data_loader):
-                if batch_idx < self.current_batch_idx:
-                    continue
-
-                # Log progress.
-                logger.info(f'Starting epoch {epoch_idx+1}/{self.max_n_epochs}, '
-                            f'batch {batch_idx+1}/{n_batches}')
-
-                # Forward. Continuous flows also return a regularization term.
-                x = batch_data['positions']
-                y, log_det_J = self.flow(x)
-
-                # Compute potentials and loss.
-                try:
-                    potential_y = self.potential_energy_func(y, batch_data['dimensions'][:,:3])
-                except KeyError:
-                    # There are no box vectors.
-                    potential_y = self.potential_energy_func(y)
-
-                # Convert potentials to units of kT.
-                potential_y = potential_y / self.kT
-                loss = self._loss(potential_y, log_det_J)
-
-                # Backpropagation.
-                self.optimizer.zero_grad()
-                loss.backward()
-
-                # Optimization step.
-                self.optimizer.step()
-                if self.scheduler is not None:
-                    self.scheduler.step(loss)
-
-                # Log potentials.
-                self.tfep_cache.save_train_tensors(
-                    tensors={
-                        'dataset_sample_index': batch_data['dataset_sample_index'],
-                        'trajectory_sample_index': batch_data['trajectory_sample_index'],
-                        'potential': potential_y,
-                        'log_det_J': log_det_J,
-                    },
-                    epoch_idx=epoch_idx,
-                    batch_idx=batch_idx,
-                )
-
-                # Log loss.
-                self.tfep_cache.save_train_metrics(
-                    tensors={'loss': loss},
-                    epoch_idx=epoch_idx,
-                    batch_idx=batch_idx,
-                )
-
-                # Save checkpoint.
-                self.current_batch_idx += 1
-                if batch_idx == n_batches-1:
-                    # Increment epoch idx before saving a checkpoint so that we'll
-                    # resume from the next one.
-                    self.current_epoch_idx += 1
-
-                # Save the checkpoint.
-                step_idx = epoch_idx * n_batches + batch_idx
-                if step_idx % self.save_checkpoint_step_interval == 0:
-                    self.save_checkpoint()
-
-                # Save network parameters.
-                if (self.save_model_step_interval > 0) and (step_idx % self.save_model_step_interval == 0):
-                    model_name = f'epoch-{epoch_idx}-batch-{batch_idx}.pth'
-                    model_file_path = os.path.join(self.checkpoints_dir_path, model_name)
-                    torch.save(self.flow.state_dict(), model_file_path)
-
-        logger.info('Training completed!')
-
-    def create_default_optimizer(self):
-        """Create the default optimizer (currently AdamW)."""
-        return torch.optim.AdamW(self.flow.parameters())
-
-    def save_checkpoint(self):
-        """Save the state of the model and the trainer for later resuming."""
-        # Save latest flow separately so that we can simply load it for evaluation.
-        torch.save(self.flow.state_dict(), self.flow_checkpoint_file_path)
-
-        # Trainer and optimizer parameters.
-        trainer_checkpoint = {
-            'optimizer': self.optimizer.state_dict(),
-            'max_n_epochs': self.max_n_epochs,
-            'save_model_step_interval': self.save_model_step_interval,
-            'save_checkpoint_step_interval': self.save_checkpoint_step_interval,
-            'current_epoch_idx': self.current_epoch_idx,
-            'current_batch_idx': self.current_batch_idx,
-            'base_seed': self._base_seed,
-        }
-        if self.scheduler is not None:
-            trainer_checkpoint['scheduler'] = self.scheduler.state_dict()
-        torch.save(trainer_checkpoint, self.trainer_checkpoint_file_path)
-
-    @property
-    def _default_checkpoint_dir_path(self):
-        """By default we place the checkpoints in the same directory used for the tfep cache."""
-        return os.path.join(os.path.dirname(self.tfep_cache.save_dir_path), self.DEFAULT_CHECKPOINTS_DIR_NAME)
-
-    def _load_checkpoint(self, max_n_epochs, save_model_step_interval, save_checkpoint_step_interval):
-        """Load the state of the flow, trainer, and optimizer."""
-        # Load the flow parameters.
-        self.flow.load_state_dict(torch.load(self.flow_checkpoint_file_path))
-
-        # Load state the trainer state.
-        trainer_state = torch.load(self.trainer_checkpoint_file_path)
-
-        # Resume optimizer.
-        self.optimizer.load_state_dict(trainer_state['optimizer'])
-
-        # Resume scheduler.
-        if 'scheduler' in trainer_state:
-            self.scheduler.load_state_dict(trainer_state['scheduler'])
-
-        # max_n_epochs passed in __init__ overwrites the saved one.
-        if self.max_n_epochs is None:
-            self.max_n_epochs = trainer_state['max_n_epochs']
-        elif self.max_n_epochs < trainer_state['max_n_epochs']:
-            raise ValueError(f"Passed max_n_epochs={max_n_epochs} but the flow has been "
-                             f"trained already for {trainer_state['max_n_epochs']} epochs")
-
-        # Update attributes that cannot currently be changed on resuming.
-        self.current_epoch_idx = trainer_state['current_epoch_idx']
-        self.current_batch_idx = trainer_state['current_batch_idx']
-        self.save_model_step_interval = trainer_state['save_model_step_interval']
-        self.save_checkpoint_step_interval = trainer_state['save_checkpoint_step_interval']
-        self._base_seed = trainer_state['base_seed']
-
-
-# =============================================================================
-# ANALYSIS
-# =============================================================================
-
-# TODO: MOVE THIS TO TFEP PACKAGE.
-def evaluate_potentials(
-        potential_energy_func,
-        kT,
-        tfep_cache,
-        dataset,
-        batch_size,
-        global_step,
-        flow=None
-):
-    """Evaluate and store the potentials in the cache for all samples in the data loader."""
-    if flow is not None:
-        flow.eval()
-
-    # Check if we have already computed some potentials.
-    current_data = tfep_cache.read_eval_tensors(step_idx=global_step, as_numpy=True)
-    if 'trajectory_sample_index' in current_data:
-        # Identify the indices of the dataset that still needs to be computed.
-        computed_traj_indices_set = set(current_data['trajectory_sample_index'])
-        to_compute_dataset_indices = [i for i, v in enumerate(dataset.trajectory_sample_indices)
-                                      if v not in computed_traj_indices_set]
-
-        # Create a subset of the dataset.
-        dataset = tfep.io.TrajectorySubset(dataset, to_compute_dataset_indices)
-
-    # Create data_loader.
-    data_loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size)
-
-    # Compute all potentials.
-    for batch_idx, batch_data in enumerate(data_loader):
-        logger.info('Starting batch {}/{}'.format(batch_idx+1, len(data_loader)))
-
-        x = batch_data['positions']
-        box_vectors = batch_data['dimensions'][:,:3]
-
-        # Apply map.
-        if flow is not None:
-            x, log_det_J = flow(x)
-
-        # Compute the potential.
-        potentials = potential_energy_func(x, box_vectors)
-
-        # Store units in units of kT.
-        potentials = potentials / kT
-
-        # Store everything in the cache. It doesn't make sense to store
-        # dataset_sample_index here since after resuming and taking a subset
-        # they don't correspond to the indices in the dataset.
-        tensors = {
-            'trajectory_sample_index': batch_data['trajectory_sample_index'],
-            'potential': potentials,
-        }
-        if flow is not None:
-            tensors['log_det_J'] = log_det_J
-
-        tfep_cache.save_eval_tensors(step_idx=global_step, tensors=tensors)
-
-    logger.info('Evaluation completed!')
+        super().__init__(
+            potential_energy_func=potential_energy_func,
+            topology_file_path=topology_file_path,
+            coordinates_file_path=coordinates_file_path,
+            temperature=TEMPERATURE,
+            batch_size=batch_size,
+            mapped_atoms=self.MAPPED_ATOMS_SELECTION,
+            conditioning_atoms=None,  # Determined automatically in determine_atom_indices.
+            origin_atom=None,  # Determined automatically in determine_atom_indices.
+            axes_atom=None,  # Determined automatically in determine_atom_indices.
+            tfep_logger_dir_path=tfep_logger_dir_path,
+            auto_reference_frame=False,
+            n_maf_layers=6,
+        )
+
+    def create_dataset(self):
+        # TODO: This aggregates multiple repeats of different lengths. Should/how do we truncate them?
+        # TODO: Should we subsample and/or remove the first part of the trajectory?
+        return super().create_dataset()
+
+    def determine_atom_indices(self):
+        """Extends base class to automatically determine conditioning and reference atoms
+
+        The conditioning atoms are selected as the protein atoms within 3 Angstrom
+        of any mapped atom for at least 75% of the trajectory.
+
+        Similarly, the origin, axis, and plane atoms are selected as the three
+        conditioning atoms that remain within 3 Angstrom from any mapped atom
+        for the longest time (the origin atom the most stable and the plane atom
+        the least among the three).
+
+        """
+        # Select atoms that are close (within 3 Angstrom) to the mapped atoms.
+        mapped_atoms_group = self.dataset.universe.select_atoms(self.MAPPED_ATOMS_SELECTION)
+        neighbor_atom_group = self.dataset.universe.select_atoms(
+            'around 3 group mapped', updating=True, mapped=mapped_atoms_group)
+
+        # We select up to ~500 frames to speed this up.
+        step = max(1, int(len(self.dataset.universe.trajectory) / 500))
+
+        # Count occurrences in which the atoms where close.
+        n_frames = 0
+        atom_counts = collections.Counter()
+        for ts in self.dataset.universe.trajectory[::step]:
+            atom_counts.update(neighbor_atom_group.ix)
+            n_frames += 1
+
+        # Select the ones staying closed to the mapped for at least 75% of the time.
+        atom_indices, atom_counts = zip(*atom_counts.most_common())
+        atom_counts = np.array(atom_counts) / n_frames
+        last_atom_idx = np.searchsorted(-atom_counts, -0.75)
+
+        # We need at least three stable atoms to determine the reference atoms.
+        if last_atom_idx < 2:
+            raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
+
+        # super().determine_atom_indices will read conditioning and reference atoms from self.hparams.
+        self.hparams.conditioning_atoms = sorted(atom_indices[:last_atom_idx])
+
+        # Select the three most stable atoms as reference atoms.
+        self.hparams.origin_atom = atom_indices[0]
+        self.hparams.axes_atoms = atom_indices[1:3]
+
+        # Log the selected conditioning atom indices.
+        logger.info('Selected conditioning atoms: {}'.format(self.hparams.conditioning_atoms))
+        logger.info('Selected origin atom: {}'.format(self.hparams.origin_atom))
+        logger.info('Selected axes atoms: {}'.format(self.hparams.axes_atoms))
+
+        # Resolve all atom indices.
+        super().determine_atom_indices()
 
 
 # =============================================================================
 # MAIN
 # =============================================================================
 
-def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
-    # This controls whether the MiMiC output folders is deleted.
-    # Set to False for debug (but run only 1 batch).
-    cleanup_working_dir = True
-
-    # Make sure the experiment is reproducible.
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
+def train_tfep_map(edge, state, phase, debug=False, seed=None):
+    """Train the normalizing flow and saves all the single-point potential energies."""
     # Use double throughout since the NN is not the bottleneck in memory/speed.
     torch.set_default_dtype(torch.float64)
 
-    # Find paths to input files.
-    state_phase = 'state' + state + '_' + phase
-    repeat_dir_name = 'repeat-' + str(repeat_idx)
-    edge_dir_path = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_'+edge)
-    mimic_dir_path = os.path.join(SCRIPT_DIR_PATH, 'mimic', 'p38', 'edge_'+edge, state_phase)
+    # Kwargs dictionary to be passed to format() to determine various file/directory paths.
+    format_kwargs = dict(edge=edge, state=state, phase=phase)
 
-    # Reference simulation trajectory files.
-    structure_file_path = os.path.join(edge_dir_path, EQ_SUBDIR_NAME, state_phase, repeat_dir_name, 'eqout.gro')
-    # trajectory_file_path = os.path.join(edge_dir_path, EQ_SUBDIR_NAME, state_phase, repeat_dir_name, 'traj_comp.xtc')  # TODO: FIX ME
-    trajectory_file_path = os.path.join(edge_dir_path, EQ_SUBDIR_NAME, state_phase, repeat_dir_name, 'traj.trr')
+    # Configure calculation depending on whether we are in debug mode or not.
+    if not debug:
+        # Training batch size.
+        batch_size = 16
 
-    # TFEP log folder.
-    if standard_fep:
-        tfep_cache_dir_path = os.path.join(edge_dir_path, FEP_SUBDIR_NAME, state_phase, repeat_dir_name)
+        # Perform a single-epoch training.
+        max_epochs = 1
+        max_steps = None
+
+        # Whether MiMiC working directory is deleted at the end of execution.
+        cleanup_mimic_working_dir = True
+
+        # Type of profiling run by PyTorch Lightning.
+        # See https://lightning.ai/docs/pytorch/stable/tuning/profiler.html
+        profiler = None
+
+        # Root output directory where energies, checkpoints, and logs are saved.
+        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(**format_kwargs)
+
+        # Whether to run batches of single-point calculations serially or in parallel.
+        serial = False
     else:
-        tfep_cache_dir_path = os.path.join(edge_dir_path, TFEP_SUBDIR_NAME, state_phase, repeat_dir_name)
-    checkpoints_dir_path = os.path.join(tfep_cache_dir_path, 'checkpoints')
+        # Debug configuration.
+        batch_size = 1
+        max_epochs = None
+        max_steps = 1
+        cleanup_mimic_working_dir = False
+        profiler = 'simple'
+        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH_DEBUG.format(**format_kwargs)
+        serial = True
 
-    # MiMiC input files.
-    mdp_input_file_path = os.path.join(SCRIPT_DIR_PATH, 'mimic', 'state'+state+'.mdp')
-    if phase == 'water':
-        top_input_file_path = os.path.join(edge_dir_path, TOP_SUBDIR_NAME, 'topol_water.top')
-    else:
-        top_input_file_path = os.path.join(edge_dir_path, TOP_SUBDIR_NAME, 'topol_amber.top')
-    index_input_file_path = os.path.join(mimic_dir_path, 'index.ndx')
-    cpmd_template_file_path = os.path.join(mimic_dir_path, 'cpmd.inp')
-    root_working_dir_path = os.path.join(tfep_cache_dir_path, 'tmp')
+    # If we don't find SLURM variables we assume we're running locally and
+    # run two tasks (1 for GROMACS and 1 for CPMD) on a single node.
+    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK'), 2)
+    n_nodes = int(os.getenv('SLURM_JOB_NUM_NODES'), 1)
+    n_tasks = int(os.getenv('SLURM_NTASKS'), 2)
 
-    # Load the trajectory dataset.
-    universe = MDAnalysis.Universe(structure_file_path, trajectory_file_path)
-    dataset = tfep.io.TrajectoryDataset(universe=universe)
-    dataset.subsample(
-        # start=2068.0 * UNIT.picoseconds,  # Used for the 6ns trajectories.
-        start=2050.0 * UNIT.picoseconds,  # Used for the 1}{02ns trajectories.
-    )
-
-    # Initialize the data loader.
-    data_loader = torch.utils.data.DataLoader(
-        dataset,
-        # batch_size=1,  # TODO: FIX ME
-        # batch_size=12,  # Used for the 6ns trajectories.
-        batch_size=16,  # Used for the 102ns trajectories.
-        shuffle=not standard_fep,
-    )
-
-    # Configure srun command to launch a single MiMiC execution on SLURM.
-    # For some reason GROMACS crashes it it gets a full node so we run each mimic
-    # run on a single node and assign 1 task to GROMACS and all the rest to CPMD.
-    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK'))
-    n_nodes = int(os.getenv('SLURM_JOB_NUM_NODES'))
-    n_tasks = int(os.getenv('SLURM_NTASKS'))
-    # n_cpus_per_task = 4  # TODO: FIX ME
-    # n_nodes = data_loader.batch_size
-    # n_tasks = 32 * n_nodes
-    assert n_tasks % n_nodes == 0
     n_tasks_per_node = n_tasks // n_nodes
+    assert n_tasks % n_nodes == 0
+    assert batch_size % n_nodes == 0
 
     # Create SRunLauncher.
-    assert data_loader.batch_size % n_nodes == 0
+    # TODO: CONVERT THIS TO USE MULTIPROG. THE OLD INTERFACE DOESN'T WORK ANYMORE.
+    # TODO: CHECK IF THE FOLLOWING IS STILL A PROBLEM (AND BENCHMARK OTHER SOLUTIONS).
+    # For some reason GROMACS crashes it it gets a full node so we run each mimic
+    # run on a single node and assign 1 task to GROMACS and all the rest to CPMD.
     srun_launcher = SRunLauncher(
+        # Maximum time allocated to a single MiMiC execution before it's considered crashed and restarted.
         time='0-00:15:00',
         n_nodes=[1, 1],  # srun --nodes
         n_tasks=[n_tasks_per_node-1, 1],  # srun --ntasks
         multiprog=False
     )
 
-    # PotentialMiMiC requires the working dir to exist.
-    working_dir_path = []
-    for i in range(data_loader.batch_size):
-        dir_path = os.path.join(root_working_dir_path, 'batch-'+str(i))
-        working_dir_path.append(dir_path)
-        os.makedirs(dir_path, exist_ok=True)
+    # Find all repeats and order them by repeat index.
+    repeat_dir_paths = list(glob.glob(SIMULATION_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
+    repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
+
+    # We aggregate the trajectories of all repeats.
+    trajectory_file_paths = []
+    for repeat_dir_path in repeat_dir_paths:
+        # All structure files should have the same topology information. We take that
+        # of the last repeat. The coordinates are read from the trajectory files.
+        structure_file_path = os.path.join(repeat_dir_path, 'eqout.gro')
+        trajectory_file_paths.append(os.path.join(repeat_dir_path, 'traj.trr'))
+
+    # Collect various paths to input files/directories.
+    if phase == 'water':
+        top_input_file_path = os.path.join(TOPOLOGY_DIR_PATH.format(**format_kwargs), 'topol_water.top')
+    else:
+        top_input_file_path = os.path.join(TOPOLOGY_DIR_PATH.format(**format_kwargs), 'topol_amber.top')
 
     # Configure CPMD/GROMACS potential energy function.
+    # TODO: DO WE NEED --pin on IN GROMACS? CHECK THIS WITH BENCHMARKS.
+    # TODO: DO WE NEED TO SET MANUALLY SOMEWHERE THE NET CHARGE OR THE TOTAL NUMBER OF ELECTRONS IN THE CPMD INPUT?
     cpmd = Cpmd(
-        cpmd_template_file_path,
-        '/p/project/cias-5/ippoliti/PROGRAMS/ARCHIVE/CPMD/PP/',
+        os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'cpmd.inp'),
+        '/p/usersoftware/ias-5/ARCHIVE/CPMD/PP/',
         executable_path='cpmd.x',
     )
     mdrun = GmxMdrun(
@@ -814,23 +387,24 @@ def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
     )
     grompp = GmxGrompp(
         executable_path='gmx_mpi_d',
-        mdp_input_file_path=mdp_input_file_path,
+        mdp_input_file_path=os.path.join(MIMIC_MDP_DIR_PATH, f'state{state}.mdp'),
         structure_input_file_path=structure_file_path,
         top_input_file_path=top_input_file_path,
-        index_input_file_path=index_input_file_path,
+        index_input_file_path=os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'index.ndx'),
         n_max_warnings=2,
     )
 
-    # Initialize TFEPCache where to save potential energies.
-    tfep_cache = tfep.io.TFEPCache(save_dir_path=tfep_cache_dir_path, data_loader=data_loader)
+    # Create one working directory for each parallel MiMiC process. The
+    # PotentialMiMiC class requires the working directories to exist.
+    root_mimic_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
+    mimic_working_dir_paths = []
+    for i in range(batch_size):
+        dir_path = os.path.join(root_mimic_working_dir_path, f'batch-{i}')
+        mimic_working_dir_paths.append(dir_path)
+        os.makedirs(dir_path, exist_ok=True)
 
-    # We use a Queue to associate each Pool process to a node.
-    node_indices = multiprocessing.Queue()
-    for node_idx in range(n_nodes):
-        node_indices.put(node_idx)
-
-    # from tfep.utils.parallel import SerialStrategy  # TODO: FIX ME
-    with multiprocessing.Pool(data_loader.batch_size, initializer=set_global_relative_node_idx, initargs=(node_indices,)) as pool:
+    # We create one parallel process responsible to launch a MiMiC process per node.
+    with create_parallelization_strategy(n_nodes, batch_size, serial=serial) as parallelization_strategy:
         potential_energy_func = PotentialMiMiC(
             cpmd_cmd=cpmd,
             mdrun_cmd=mdrun,
@@ -838,116 +412,98 @@ def train_and_eval(edge, phase, state, repeat_idx, standard_fep=False, seed=0):
             launcher=srun_launcher,
             positions_unit=UNIT.angstrom,
             energy_unit=UNIT.kJ/UNIT.mole,
-            working_dir_path=working_dir_path,
-            cleanup_working_dir=cleanup_working_dir,
-            # parallelization_strategy=SerialStrategy(),  # TODO: FIX ME
-            parallelization_strategy=ProcessPoolStrategy(pool),
+            working_dir_path=mimic_working_dir_paths,
+            cleanup_working_dir=cleanup_mimic_working_dir,
+            parallelization_strategy=parallelization_strategy,
             launcher_kwargs={'stdout': subprocess.PIPE},
             n_attempts=10,
             on_unconverged='nan',
             on_local_error='raise',
         )
-        # potential_energy_func=lambda x, y: torch.ones(len(x))  # TODO: FIX ME
+        # potential_energy_func=lambda x, y: torch.ones(len(x))  # TODO: DE-COMMENT ME TO TEST LOCALLY WITHOUT MIMIC
 
-        # Convert kT to the units returned by potential_energy_func.
-        kT = KT.to(potential_energy_func.energy_unit).magnitude
+        # Create the model.
+        tfep_map = TFEPMap(
+            potential_energy_func=potential_energy_func,
+            topology_file_path=structure_file_path,
+            coordinates_file_path=trajectory_file_paths,
+            batch_size=batch_size,
+            tfep_logger_dir_path=os.path.join(root_output_dir_path, 'tfep_logs'),
+        )
 
-        if standard_fep:
-            evaluate_potentials(
-                potential_energy_func,
-                kT,
-                tfep_cache,
-                data_loader.dataset,
-                data_loader.batch_size,
-                global_step=0
-            )
-        else:
-            # Create the normalizing flow model.
-            flow = TFEPMap(
-                universe=dataset.universe,
-                mapped_atoms_selection='resname MOL',
-                conditioning_atoms_selection=None if phase == 'water' else 'auto',
-            )
-
-            # Configure trainer.
-            trainer = TFEPTrainer(
-                flow=flow,
-                potential_energy_func=potential_energy_func,
-                kT=kT,
-                tfep_cache=tfep_cache,
-                # max_n_epochs=4,
-                save_model_step_interval=10,
-            )
-
-            # Train the network.
-            trainer.fit(data_loader)
+        # Train.
+        checkpoint_callback = lightning.pytorch.callbacks.ModelCheckpoint(
+            dirpath=root_output_dir_path,  # Where to save checkpoints.
+            save_last=True,  # Always create file 'last.ckpt' symbolic link to actual checkpoint.
+            every_n_train_steps=10,  # Save checkpoint every 10 steps. (TODO: Check how long it takes to save a checkpoint)
+            save_on_train_epoch_end=True,  # Save checkpoint at the end of an epoch.
+        )
+        trainer = lightning.Trainer(
+            logger=True,  # Lightning logging (e.g., loss function).
+            callbacks=[checkpoint_callback],
+            max_epochs=max_epochs,
+            max_steps=max_steps,
+            log_every_n_steps=1,  # Log at every training step.
+            profiler=profiler,
+            default_root_dir=root_output_dir_path,  # Where to save logs (if different from ModelCheckpoint).
+        )
+        trainer.fit(tfep_map, ckpt_path='last')
 
     # Remove working dir path.
-    if cleanup_working_dir:
-        shutil.rmtree(root_working_dir_path)
+    if cleanup_mimic_working_dir:
+        shutil.rmtree(root_mimic_working_dir_path)
 
 
-def run_tfep_analysis(edge, phase, state, repeat_idx, standard_fep=False):
+def run_tfep_analysis(edge, state, phase):
     """Compute the free energy."""
+    # TODO: DOUBLE CHECK THESE TWO
     ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
     gmx_energy_potential_idx = 10  # Index selecting "Potential" with gmx energy.
 
-    # Find paths to input files.
-    state_phase = 'state' + state + '_' + phase
-    repeat_dir_name = 'repeat-' + str(repeat_idx)
-    edge_dir_path = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_'+edge)
+    # Kwargs dictionary to be passed to format() to determine various file/directory paths.
+    format_kwargs = dict(edge=edge, state=state, phase=phase)
 
-    # Reference simulation trajectory files.
-    structure_file_path = os.path.join(edge_dir_path, EQ_SUBDIR_NAME, state_phase, repeat_dir_name, 'eqout.gro')
-    trajectory_file_path = os.path.join(edge_dir_path, EQ_SUBDIR_NAME, state_phase, repeat_dir_name, 'traj_comp.xtc')
-    ref_energies_file_path = os.path.join(edge_dir_path, EQ_SUBDIR_NAME, state_phase, repeat_dir_name, 'ener.xvg')
-
-    # TFEP log folder.
-    if standard_fep:
-        tfep_cache_dir_path = os.path.join(edge_dir_path, FEP_SUBDIR_NAME, state_phase, repeat_dir_name)
-    else:
-        tfep_cache_dir_path = os.path.join(edge_dir_path, TFEP_SUBDIR_NAME, state_phase, repeat_dir_name)
-
-    # Convert ener.edr to ener.xvg if necessary.
-    if not os.path.isfile(ref_energies_file_path):
-        edr_file_path = os.path.splitext(ref_energies_file_path)[0] + '.edr'
-
-        # echo 10 | gmx_mpi_d energy -f ener.edr -o ener.xvg
-        echo_cmd = ["echo", str(gmx_energy_potential_idx)]
-        gmx_energy_cmd = ['gmx_mpi_d', 'energy', '-f', edr_file_path, '-o', ref_energies_file_path]
-        with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
-            with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
-                p2.communicate()
-
-    # Load the trajectory with associated reference energies.
-    universe = MDAnalysis.Universe(structure_file_path, trajectory_file_path)
-    universe.trajectory.add_auxiliary(
-        auxname='ref_energy',
-        auxdata=MDAnalysis.auxiliary.XVG.XVGReader(ref_energies_file_path)
-    )
-
-    # Read the data in the cache.
+    # Read the data in the TFEP cache (DFT potentials).
+    tfep_cache_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(**format_kwargs), 'tfep_logs')
     tfep_cache = tfep.io.TFEPCache(tfep_cache_dir_path)
-    if standard_fep:
-        data = tfep_cache.read_eval_tensors(step_idx=0, sort_by='trajectory_sample_index', remove_nans='potential')
-    else:
-        data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
+    data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
-    # Read all the reference energies.
-    trajectory_indices = data['trajectory_sample_index'].tolist()
-    data['ref_potential'] = torch.empty_like(data['potential'])
-    for i, ts in enumerate(universe.trajectory[trajectory_indices]):
-        data['ref_potential'][i] = ts.aux['ref_energy'][ref_energy_col_idx]
+    # Find all repeats and order them by repeat index.
+    repeat_dir_paths = list(glob.glob(SIMULATION_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
+    repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
 
-    # log_det_Js are stored in in units of kT.
+    # Read the reference potentials from the GROMACS output files.
+    ref_potentials = []
+    for repeat_dir_path in repeat_dir_paths:
+        ref_potentials_file_path = os.path.join(repeat_dir_path, 'ener.xvg')
+
+        # GROMACS outputs the energies in .edr format. Convert them to xvg if
+        # we didn't do it in a previous analysis.
+        if not os.path.isfile(ref_potentials_file_path):
+            edr_file_path = os.path.join(repeat_dir_path, 'ener.edr')
+
+            # echo 10 | gmx_mpi_d energy -f ener.edr -o ener.xvg
+            echo_cmd = ["echo", str(gmx_energy_potential_idx)]
+            gmx_energy_cmd = ['gmx_mpi_d', 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
+            with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
+                with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
+                    p2.communicate()
+
+        # Read all the reference potentials from the XVG.
+        with open(ref_potentials_file_path, 'r') as f:
+            ref_potentials = np.loadtxt(f, usecols=ref_energy_col_idx)
+
+        # Filter out the reference potentials that have not been computed.
+        ref_potentials.append(torch.tensor(ref_potentials[data['trajectory_sample_index'].numpy()]))
+
+    # Transform into a single array.
+    ref_potentials = torch.cat(ref_potentials)
+
+    # Potentials and log_det_Js in the tfep cache are stored in in units of kT
+    # while energies in GROMACS are store in kJ/mol.
     kT = KT.to(UNIT.kJ/UNIT.mol).magnitude
-
-    target_potentials = data['potential']
-    ref_potentials = data['ref_potential']
-    if standard_fep:
-        mapped_potentials = target_potentials
-    else:
-        mapped_potentials = target_potentials - data['log_det_J'] * kT
+    target_potentials = data['potential'] * kT
+    mapped_potentials = target_potentials - data['log_det_J'] * kT
 
     # Log so that we now how many energy calculations have not converged.
     print('Found', len(target_potentials), 'valid samples to compute the DF.')
@@ -956,10 +512,13 @@ def run_tfep_analysis(edge, phase, state, repeat_idx, standard_fep=False):
     work = mapped_potentials - ref_potentials
 
     # Compute the free energy and work statistics with the whole dataset.
-    df = tfep_estimator(work)
+    df = tfep.analysis.fep_estimator(work, kT=kT)
+
+    # Compute some statistics.
     potential_err = work - df
     rmse = torch.sqrt((potential_err**2).mean())
     mae = torch.abs(potential_err).mean()
+
     slope, intercept, r_value, p_value, std_err = scipy.stats.linregress(
         ref_potentials.detach().numpy(), mapped_potentials.detach().numpy())
 
@@ -981,10 +540,13 @@ def run_tfep_analysis(edge, phase, state, repeat_idx, standard_fep=False):
     result['bootstrap_sample_size'] = [10, 20, 50, 100, 200, 500, 1000, len(work)]
     result['df']['bootstrap'] = tfep.analysis.bootstrap(
         data=work,
-        statistic=tfep_estimator,
+        statistic=tfep.analysis.fep_estimator,
         n_resamples=5000,
-        bootstrap_sample_size=result['bootstrap_sample_size']
+        bootstrap_sample_size=result['bootstrap_sample_size'],
+        take_first_only=True,
+        batch=1000,
     )
+
 
     # Convert all tensors to lists/floats using recursion before serializing.
     def tensor_to_python(_x):
@@ -1004,7 +566,6 @@ def run_tfep_analysis(edge, phase, state, repeat_idx, standard_fep=False):
     result = tensor_to_python(result)
 
     from pprint import pprint
-    print('\nstandard_fep =', standard_fep)
     pprint(result)
     print()
 
@@ -1023,22 +584,30 @@ if __name__ == '__main__':
     # Options for both standard and targeted reweighting.
     parser.add_argument('--edge', type=str, dest='edge',
                         help='The name of the edge (e.g., "p38a_2g_p38a_2f".')
-    parser.add_argument('--phase', type=str, dest='phase',
-                        help='The phase to reweight (i.e., "protein" or "water")')
     parser.add_argument('--state', type=str, dest='state',
                         help='The alchemical state to reweight (i.e., "A" or "B").')
-    parser.add_argument('--repeat', type=int, dest='repeat_idx',
-                        help='The repeat index (i.e., zero-based) used for reweighting.')
-    parser.add_argument('--fep', dest='standard_fep', action='store_true',
-                        help='Runs the standard FEP without training a flow')
+    parser.add_argument('--phase', type=str, dest='phase',
+                        help='The phase to reweight (i.e., "protein" or "water")')
     parser.add_argument('--df', dest='compute_df', action='store_true',
                         help='Use the cached potential to compute the free energy difference.')
+    parser.add_argument('--debug', dest='debug', action='store_true',
+                        help='Set the training to run a single DFT calculation using a serial strategy and with profiling.')
+    parser.add_argument('--seed', type=int, dest='seed',
+                        help='The seed for numpy and pytorch.')
     args = parser.parse_args()
 
-    compute_df = args.compute_df
-    del args.compute_df
+    # Make sure the experiment is reproducible.
+    if args.seed:
+        import random
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        del args.seed
 
-    if compute_df:
+    # Either train and evaluate potential energies or compute the free energy estimate.
+    if args.compute_df:
+        del args.compute_df
+        del args.debug
         run_tfep_analysis(**vars(args))
     else:
-        train_and_eval(**vars(args))
+        train_tfep_map(**vars(args))
