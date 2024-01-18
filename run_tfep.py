@@ -411,16 +411,16 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
     assert batch_size % n_nodes == 0
 
     # Create SRunLauncher.
-    # TODO: CONVERT THIS TO USE MULTIPROG. THE OLD INTERFACE DOESN'T WORK ANYMORE.
     # TODO: CHECK IF THE FOLLOWING IS STILL A PROBLEM (AND BENCHMARK OTHER SOLUTIONS).
     # For some reason GROMACS crashes it it gets a full node so we run each mimic
     # run on a single node and assign 1 task to GROMACS and all the rest to CPMD.
     srun_launcher = SRunLauncher(
         # Maximum time allocated to a single MiMiC execution before it's considered crashed and restarted.
         time='0-00:15:00',
-        n_nodes=[1, 1],  # srun --nodes
+        n_nodes=1,  # srun --nodes
         n_tasks=[n_tasks_per_node-1, 1],  # srun --ntasks
-        multiprog=False
+        n_cpus_per_task=n_cpus_per_task,
+        multiprog=True,
     )
 
     # Find all repeats and order them by repeat index.
