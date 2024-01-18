@@ -110,6 +110,58 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
 
 
 # =============================================================================
+# OTHER UTILS
+# =============================================================================
+
+# TODO: THIS REQUIRES CHANGES TO MiMicPy AND THE PATH TO THE FORCEFIELD TO WORK (SEE DOCSTRING)
+def create_gmx_to_cpmd_atom_indices_map(
+        cpmd_input_file_path,
+        gromacs_top_file_path,
+        output_json_file_path,
+):
+    """
+    Current version (Jan 18) of MiMiCPy does not support topology files for free
+    energy calculations. To make this work, I had to modify the Itp.__read_atoms()
+    method in mimicpy/topology/itp.py to not raise an error with lines with more
+    than 8 columns (columns 9, 10, and 11 are typeB, chargeB, massB parameters
+    for stateB).
+
+    WARNING: Even so, this probably gives only the atomtypes of state A, even when
+    running state B. The atom types affect the order of the order of the atoms in
+    CPMD so we'll have to modify MiMiCPy to be state-aware as well.
+
+    This requires gromacs and GMXLIB to be defined. On JURECA, you can do
+
+    source /p/usersoftware/ias-5/MODULES/JURECA-DC/gromacs-2020.4+plumed-2.6.2.sh
+    export GMXLIB='/p/usersoftware/ias-5/BIN/JURECA-DC/gromacs-2020.4+plumed/share/gromacs'
+
+    Also, all the topology files and the amber99sb-star-ildn-mut.ff folder must
+    be in the same folder as topol_amber/water.top. We might avoid copying the
+    amber99sb-star-ildn-mut.ff folder if we install in in the same path pointed
+    by GMXLIB.
+
+    Parameters
+    ----------
+    cpmd_input_file_path : str
+        Example: "alchemical-tfep/mimic/p38/edge_p38a_2g_p38a_2f/stateA_protein/cpmd.inp".
+    gromacs_top_file_path : str
+        Example: "alchemical-tfep/p38/calculations/edge_p38a_2g_p38a_2f/topology/topol_amber.top"
+    output_json_file_path : str
+        Example: "alchemical-tfep/mimic/p38/edge_p38a_2g_p38a_2f/stateA_protein/gmx_to_cpmd_atom_indices.json"
+
+    """
+    import mimicpy
+
+    cpmd = mimicpy.CpmdScript.from_file(cpmd_input_file_path)
+    top = mimicpy.Top(gromacs_top_file_path, buffer=1000)
+    id_conversion_dict = cpmd.gmx_to_cpmd_idx(top)
+
+    with open(output_json_file_path, 'w') as f:
+        json.dump(id_conversion_dict, f)
+
+
+
+# =============================================================================
 # TFEP MAP
 # =============================================================================
 
