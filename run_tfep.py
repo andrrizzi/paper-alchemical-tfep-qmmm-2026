@@ -7,6 +7,18 @@
 """
 Run TFEP on the alchemical calculations.
 
+Examples:
+
+    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein
+
+For debugging training
+
+    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --debug
+
+For computing (after training the free energy correction>
+
+    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --df
+
 """
 
 
@@ -143,21 +155,26 @@ def create_gmx_to_cpmd_atom_indices_map(
     Parameters
     ----------
     cpmd_input_file_path : str
-        Example: "alchemical-tfep/mimic/p38/edge_p38a_2g_p38a_2f/stateA_protein/cpmd.inp".
+        Example: "mimic/p38/edge_p38a_2g_p38a_2f/stateA_protein/cpmd.inp".
     gromacs_top_file_path : str
-        Example: "alchemical-tfep/p38/calculations/edge_p38a_2g_p38a_2f/topology/topol_amber.top"
+        Example: "p38/calculations/edge_p38a_2g_p38a_2f/topology/topol_amber.top"
     output_json_file_path : str
-        Example: "alchemical-tfep/mimic/p38/edge_p38a_2g_p38a_2f/stateA_protein/gmx_to_cpmd_atom_indices.json"
+        Example: "mimic/p38/edge_p38a_2g_p38a_2f/stateA_protein/gmx_to_cpmd_atom_indices.json"
 
     """
     import mimicpy
 
+    # Find the atom map.
     cpmd = mimicpy.CpmdScript.from_file(cpmd_input_file_path)
     top = mimicpy.Top(gromacs_top_file_path, buffer=1000)
-    id_conversion_dict = cpmd.gmx_to_cpmd_idx(top)
+    mimicpy_atom_indices_map = cpmd.gmx_to_cpmd_idx(top)
 
+    # The indices from mimicpy is 1-based. We need the indices to be 0-based.
+    tfep_atom_indices_map = {gmx_idx-1: cpmd_idx-1 for gmx_idx, cpmd_idx in mimicpy_atom_indices_map.items()}
+
+    # Save on disk.
     with open(output_json_file_path, 'w') as f:
-        json.dump(id_conversion_dict, f)
+        json.dump(tfep_atom_indices_map, f)
 
 
 
@@ -370,7 +387,8 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
         # Root output directory where energies, checkpoints, and logs are saved.
         root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(**format_kwargs)
 
-        # Whether to run batches of single-point calculations serially or in parallel.
+        # Whether to run multiple instances of MiMiC to compute single-point
+        # energies and forces serially or in parallel.
         serial = False
     else:
         # Debug configuration.
