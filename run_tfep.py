@@ -435,6 +435,12 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
         structure_file_path = os.path.join(repeat_dir_path, 'eqout.gro')
         trajectory_file_paths.append(os.path.join(repeat_dir_path, 'traj.trr'))
 
+    # Load the atom map.
+    with open(os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'gmx_to_cpmd_atom_indices.json')) as f:
+        # JSON saves keys always as strings. Convert them to integers.
+        gromacs_to_cpmd_atom_indices = json.load(f)
+        gromacs_to_cpmd_atom_indices = {int(k): v for k, v in gromacs_to_cpmd_atom_indices.items()}
+
     # Collect various paths to input files/directories.
     if phase == 'water':
         top_input_file_path = os.path.join(TOPOLOGY_DIR_PATH.format(**format_kwargs), 'topol_water.top')
@@ -479,6 +485,7 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
             cpmd_cmd=cpmd,
             mdrun_cmd=mdrun,
             grompp_cmd=grompp,
+            gromacs_to_cpmd_atom_indices=gromacs_to_cpmd_atom_indices,
             launcher=srun_launcher,
             positions_unit=UNIT.angstrom,
             energy_unit=UNIT.kJ/UNIT.mole,
