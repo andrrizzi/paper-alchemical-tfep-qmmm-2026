@@ -132,15 +132,18 @@ def create_gmx_to_cpmd_atom_indices_map(
         output_json_file_path,
 ):
     """
-    Current version (Jan 18) of MiMiCPy does not support topology files for free
-    energy calculations. To make this work, I had to modify the Itp.__read_atoms()
-    method in mimicpy/topology/itp.py to not raise an error with lines with more
-    than 8 columns (columns 9, 10, and 11 are typeB, chargeB, massB parameters
-    for stateB).
+    As of today (Jan 18), there is a bug in mimicpy.CpmdScript.gmx_to_cpmd_idx()
+    where the indices of the atoms of the QM region are not mapped correctly. To
+    make this work I had to patch mimicpy.CpmdScript.gmx_to_cpmd_idx() locally
+    with a bugfix. Moreover, mimicpy does not support topology files for free
+    energy calculations. I had to modify the Itp.__read_atoms() method in
+    mimicpy/topology/itp.py to not raise an error with lines with more than 8
+    columns (columns 9, 10, and 11 are typeB, chargeB, massB parameters for
+    stateB).
 
-    WARNING: Even so, this probably gives only the atomtypes of state A, even when
-    running state B. The atom types affect the order of the order of the atoms in
-    CPMD so we'll have to modify MiMiCPy to be state-aware as well.
+    WARNING: Even so, this gives only the atomtypes of state A, even when running
+    state B. The atom types affect the order of the order of the atoms in CPMD so
+    we'll have to modify MiMiCPy to be state-aware as well.
 
     This requires gromacs and GMXLIB to be defined. On JURECA, you can do
 
