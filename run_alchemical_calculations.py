@@ -34,7 +34,7 @@ import sys
 # =============================================================================
 
 # The number of repeats for each alchemical calculation.
-N_REPEATS = 5
+N_REPEATS = 25
 
 # Various hardcoded paths and directory names.
 GMX = 'gmx_mpi'
@@ -784,6 +784,7 @@ def create_ti_input_files(edge_dir_path):
             phase_subdir_name = prefix + suffix
 
             # First we need to extract the equilibrium structures for all repeats.
+            # TODO: FIX ME - THIS IS FOR THE OLD NUMBER OF REPEATS AND SUBSAMPLING INTERVAL
             for eq_repeat_dir_path in glob.glob(os.path.join(edge_eq_dir_path, phase_subdir_name, 'repeat-*')):
                 # Create a "frames" subfolder to store all the separate frames.
                 eq_repeat_frames_dir_path = os.path.join(eq_repeat_dir_path, 'frames')

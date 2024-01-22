@@ -8,8 +8,8 @@ integrator               = md
 ; Start time and timestep in ps
 tinit                    = 0
 dt                       = 0.0005
-nsteps                   = 204000000
-;102 ns
+nsteps                   = 24000000
+;12 ns
 
 ld_seed = -1
 ; For exact run continuation or redoing part of a run
@@ -37,16 +37,16 @@ nbfgscorr                = 10
 
 ; OUTPUT CONTROL OPTIONS
 ; Output frequency for coords (x), velocities (v) and forces (f)
-nstxout                  = 100000
-nstvout                  = 100000
-nstfout                  = 0
+nstxout                  = 10000
+nstvout                  = 10000
+nstfout                  = 10000
 ; Checkpointing helps you continue after crashes
 nstcheckpoint            = 1000
 ; Output frequency for energies to log file and energy file
-nstlog                   = 40000
-nstenergy                = 100000
+nstlog                   = 10000
+nstenergy                = 10000
 ; Output frequency and precision for xtc file
-nstxtcout                = 100000
+nstxtcout                = 10000
 xtc-precision            = 1000
 ; This selects the subset of atoms for the xtc file. You can
 ; select multiple groups. By default all atoms will be written.
