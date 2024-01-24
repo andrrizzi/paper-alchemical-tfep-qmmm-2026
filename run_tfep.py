@@ -405,9 +405,9 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
 
     # If we don't find SLURM variables we assume we're running locally and
     # run two tasks (1 for GROMACS and 1 for CPMD) on a single node.
-    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK'), 2)
-    n_nodes = int(os.getenv('SLURM_JOB_NUM_NODES'), 1)
-    n_tasks = int(os.getenv('SLURM_NTASKS'), 2)
+    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK', 2))
+    n_nodes = int(os.getenv('SLURM_JOB_NUM_NODES', 1))
+    n_tasks = int(os.getenv('SLURM_NTASKS', 2))
 
     n_tasks_per_node = n_tasks // n_nodes
     assert n_tasks % n_nodes == 0
