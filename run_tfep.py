@@ -101,8 +101,8 @@ KT = TEMPERATURE * UNIT.molar_gas_constant
 # PARALLELIZATION UTILS
 # =============================================================================
 
-def set_global_relative_node_idx(queue):
-    """Used to assign a node index to each parallel process running MiMiC."""
+def set_global_srun_options(queue):
+    """Assign a node index to each parallel process running MiMiC and shared srun options."""
     node_idx = queue.get()
     SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = node_idx
     SRunLauncher.GLOBAL_SRUN_OPTIONS['cpu_bind'] = 'threads'
@@ -121,7 +121,7 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
             node_indices.put(node_idx)
 
         # Create a pool of parallel processes that will launch several instances of MiMiC.
-        with multiprocessing.Pool(batch_size, initializer=set_global_relative_node_idx, initargs=(node_indices,)) as pool:
+        with multiprocessing.Pool(batch_size, initializer=set_global_srun_options, initargs=(node_indices,)) as pool:
             yield ProcessPoolStrategy(pool)
 
 
