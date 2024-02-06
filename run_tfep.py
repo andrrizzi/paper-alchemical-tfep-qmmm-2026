@@ -105,6 +105,8 @@ def set_global_relative_node_idx(queue):
     """Used to assign a node index to each parallel process running MiMiC."""
     node_idx = queue.get()
     SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = node_idx
+    SRunLauncher.GLOBAL_SRUN_OPTIONS['cpu_bind'] = 'threads'
+    SRunLauncher.GLOBAL_SRUN_OPTIONS['distribution'] = 'block:block:fcyclic'
 
 
 @contextlib.contextmanager
