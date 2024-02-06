@@ -49,6 +49,7 @@ from tfep.app import MixedMAFMap
 import tfep.analysis
 import tfep.io
 import tfep.loss
+from tfep.potentials.base import PotentialBase
 from tfep.potentials.mimic import PotentialMiMiC, Cpmd, GmxMdrun, GmxGrompp
 from tfep.utils.cli import SRunLauncher
 from tfep.utils.parallel import ProcessPoolStrategy, SerialStrategy
@@ -75,7 +76,8 @@ EDGE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_{edge
 TOPOLOGY_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'topology')
 
 # Equilibrium MD data for a given edge, state, phase, and repeat.
-SIMULATION_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'eq', 'state{state}_{phase}', 'repeat-{repeat_idx}')
+SIMULATION_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'eq', 'state{state}_{phase}')
+SIMULATION_REPEATS_DIR_PATH = os.path.join(SIMULATION_DIR_PATH, 'repeat-{repeat_idx}')
 
 # Holds GROMACS mdp file (which are the same for all systems) used by MiMiC.
 MIMIC_MDP_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'mimic')
@@ -119,6 +121,20 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
         # Create a pool of parallel processes that will launch several instances of MiMiC.
         with multiprocessing.Pool(batch_size, initializer=set_global_relative_node_idx, initargs=(node_indices,)) as pool:
             yield ProcessPoolStrategy(pool)
+
+
+# =============================================================================
+# DEBUGGING UTILS
+# =============================================================================
+
+class MockPotential(PotentialBase):
+    """Mock potential to test TFEPMaps."""
+
+    DEFAULT_ENERGY_UNIT = 'kcal'
+    DEFAULT_POSITIONS_UNIT = 'angstrom'
+
+    def forward(self, x, box_vectors):
+        return x.sum(dim=1)
 
 
 # =============================================================================
@@ -296,7 +312,7 @@ class TFEPMap(MixedMAFMap):
             mapped_atoms=self.MAPPED_ATOMS_SELECTION,
             conditioning_atoms=None,  # Determined automatically in determine_atom_indices.
             origin_atom=None,  # Determined automatically in determine_atom_indices.
-            axes_atom=None,  # Determined automatically in determine_atom_indices.
+            axes_atoms=None,  # Determined automatically in determine_atom_indices.
             tfep_logger_dir_path=tfep_logger_dir_path,
             auto_reference_frame=False,
             n_maf_layers=6,
@@ -413,6 +429,11 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
     assert n_tasks % n_nodes == 0
     assert batch_size % n_nodes == 0
 
+    # Set pytorch number of threads for intraop parallelism. We run pytorch always
+    # on a single node and use the parallel node to run MiMiC through srun.
+    n_cpus_per_node = n_cpus_per_task * n_tasks_per_node
+    torch.set_num_threads(n_cpus_per_node)
+
     # Create SRunLauncher.
     # TODO: CHECK IF THE FOLLOWING IS STILL A PROBLEM (AND BENCHMARK OTHER SOLUTIONS).
     # For some reason GROMACS crashes it it gets a full node so we run each mimic
@@ -427,7 +448,7 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
     )
 
     # Find all repeats and order them by repeat index.
-    repeat_dir_paths = list(glob.glob(SIMULATION_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
+    repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
     repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
 
     # We aggregate the trajectories of all repeats.
@@ -500,12 +521,13 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
             on_unconverged='nan',
             on_local_error='raise',
         )
-        # potential_energy_func=lambda x, y: torch.ones(len(x))  # TODO: DE-COMMENT ME TO TEST LOCALLY WITHOUT MIMIC
+        # potential_energy_func = MockPotential()  # TODO: DE-COMMENT ME TO TEST LOCALLY WITHOUT MIMIC
 
         # Create the model.
         tfep_map = TFEPMap(
             potential_energy_func=potential_energy_func,
-            topology_file_path=structure_file_path,
+            # Pass tpr file which also has information about bonds.
+            topology_file_path=os.path.join(SIMULATION_DIR_PATH.format(**format_kwargs), 'eq.tpr'),
             coordinates_file_path=trajectory_file_paths,
             batch_size=batch_size,
             tfep_logger_dir_path=os.path.join(root_output_dir_path, 'tfep_logs'),
@@ -519,6 +541,8 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
             save_on_train_epoch_end=True,  # Save checkpoint at the end of an epoch.
         )
         trainer = lightning.Trainer(
+            accelerator='cpu',
+            strategy='single_device',  # Run PyTorch on a single node (and MiMiC on multiple nodes).
             logger=True,  # Lightning logging (e.g., loss function).
             callbacks=[checkpoint_callback],
             max_epochs=max_epochs,
@@ -549,7 +573,7 @@ def run_tfep_analysis(edge, state, phase):
     data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
     # Find all repeats and order them by repeat index.
-    repeat_dir_paths = list(glob.glob(SIMULATION_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
+    repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
     repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
 
     # Read the reference potentials from the GROMACS output files.
@@ -690,4 +714,5 @@ if __name__ == '__main__':
         del args.debug
         run_tfep_analysis(**vars(args))
     else:
+        del args.compute_df
         train_tfep_map(**vars(args))
