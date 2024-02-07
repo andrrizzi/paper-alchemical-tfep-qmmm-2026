@@ -31,7 +31,6 @@ from collections.abc import Sequence
 import contextlib
 import glob
 import json
-import multiprocessing
 import os
 import shutil
 import subprocess
@@ -116,12 +115,13 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
         yield SerialStrategy()
     else:
         # We use a Queue to associate each Pool process to a node.
-        node_indices = multiprocessing.Queue()
+        mp_context = torch.multiprocessing.get_context('forkserver')
+        node_indices = mp_context.Queue()
         for node_idx in range(n_nodes):
             node_indices.put(node_idx)
 
         # Create a pool of parallel processes that will launch several instances of MiMiC.
-        with multiprocessing.Pool(batch_size, initializer=set_global_srun_options, initargs=(node_indices,)) as pool:
+        with mp_context.Pool(batch_size, initializer=set_global_srun_options, initargs=(node_indices,)) as pool:
             yield ProcessPoolStrategy(pool)
 
 
@@ -462,7 +462,7 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
         trajectory_file_paths.append(os.path.join(repeat_dir_path, 'traj.trr'))
 
     # Load the atom map.
-    with open(os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'gmx_to_cpmd_atom_indices.json')) as f:
+    with open(os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'gmx_to_cpmd_atom_indices.json'), 'r') as f:
         # JSON saves keys always as strings. Convert them to integers.
         gromacs_to_cpmd_atom_indices = json.load(f)
         gromacs_to_cpmd_atom_indices = {int(k): v for k, v in gromacs_to_cpmd_atom_indices.items()}
