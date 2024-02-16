@@ -49,7 +49,7 @@ import tfep.analysis
 import tfep.io
 import tfep.loss
 from tfep.potentials.base import PotentialBase
-from tfep.potentials.mimic import PotentialMiMiC, Cpmd, GmxMdrun, GmxGrompp
+from tfep.potentials.mimic import MiMiCPotential, Cpmd, GmxMdrun, GmxGrompp
 from tfep.utils.cli import SRunLauncher
 from tfep.utils.parallel import ProcessPoolStrategy, SerialStrategy
 
@@ -497,7 +497,7 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
     )
 
     # Create one working directory for each parallel MiMiC process. The
-    # PotentialMiMiC class requires the working directories to exist.
+    # MiMiCPotential class requires the working directories to exist.
     root_mimic_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
     mimic_working_dir_paths = []
     for i in range(batch_size):
@@ -507,7 +507,7 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
 
     # We create one parallel process responsible to launch a MiMiC process per node.
     with create_parallelization_strategy(n_nodes, batch_size, serial=serial) as parallelization_strategy:
-        potential_energy_func = PotentialMiMiC(
+        potential_energy_func = MiMiCPotential(
             cpmd_cmd=cpmd,
             mdrun_cmd=mdrun,
             grompp_cmd=grompp,
