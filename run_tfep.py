@@ -141,6 +141,7 @@ class MockPotential(PotentialBase):
 
 def create_mimic_potential(
         batch_size,
+        n_tasks_per_node,
         n_cpus_per_task,
         parallelization_strategy,
         root_output_dir_path,
@@ -167,7 +168,6 @@ def create_mimic_potential(
     )
 
     # Configure CPMD/GROMACS potential energy function.
-    # TODO: DO WE NEED --pin on IN GROMACS? CHECK THIS WITH BENCHMARKS.
     # TODO: DO WE NEED TO SET MANUALLY SOMEWHERE THE NET CHARGE OR THE TOTAL NUMBER OF ELECTRONS IN THE CPMD INPUT?
     cpmd = Cpmd(
         os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'cpmd.inp'),
@@ -540,6 +540,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
         elif potential == 'dft':
             potential_energy_func = create_mimic_potential(
                 batch_size,
+                n_tasks_per_node,
                 n_cpus_per_task,
                 parallelization_strategy,
                 root_output_dir_path,
