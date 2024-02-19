@@ -126,7 +126,7 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
 
 
 # =============================================================================
-# DEBUGGING UTILS
+# SETUP POTENTIALS
 # =============================================================================
 
 class MockPotential(PotentialBase):
@@ -137,6 +137,85 @@ class MockPotential(PotentialBase):
 
     def forward(self, x, box_vectors):
         return x.sum(dim=1)
+
+
+def create_mimic_potential(
+        batch_size,
+        n_cpus_per_task,
+        parallelization_strategy,
+        root_output_dir_path,
+        structure_file_path,
+        top_input_file_path,
+        paths_format_kwargs,
+        cleanup_mimic_working_dir,
+):
+    """Create a MiMiCPotential object."""
+    # Load the atom map.
+    with open(os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'gmx_to_cpmd_atom_indices.json'), 'r') as f:
+        # JSON saves keys always as strings. Convert them to integers.
+        gromacs_to_cpmd_atom_indices = json.load(f)
+        gromacs_to_cpmd_atom_indices = {int(k): v for k, v in gromacs_to_cpmd_atom_indices.items()}
+
+    # Create SRunLauncher.
+    srun_launcher = SRunLauncher(
+        # Maximum time allocated to a single MiMiC execution before it's considered crashed and restarted.
+        time='0-00:15:00',
+        n_nodes=1,  # srun --nodes
+        n_tasks=[n_tasks_per_node-1, 1],  # srun --ntasks
+        n_cpus_per_task=n_cpus_per_task,
+        multiprog=True,
+    )
+
+    # Configure CPMD/GROMACS potential energy function.
+    # TODO: DO WE NEED --pin on IN GROMACS? CHECK THIS WITH BENCHMARKS.
+    # TODO: DO WE NEED TO SET MANUALLY SOMEWHERE THE NET CHARGE OR THE TOTAL NUMBER OF ELECTRONS IN THE CPMD INPUT?
+    cpmd = Cpmd(
+        os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'cpmd.inp'),
+        '/p/usersoftware/ias-5/ARCHIVE/CPMD/PP/',
+        executable_path='cpmd.x',
+    )
+    mdrun = GmxMdrun(
+        executable_path='gmx_mpi_d',
+        tpr_input_file_path=None,
+        default_file_name='gromacs',
+        n_omp_threads_per_mpi_rank=n_cpus_per_task,
+    )
+    grompp = GmxGrompp(
+        executable_path='gmx_mpi_d',
+        mdp_input_file_path=os.path.join(MIMIC_MDP_DIR_PATH, f'state{state}.mdp'),
+        structure_input_file_path=structure_file_path,
+        top_input_file_path=top_input_file_path,
+        index_input_file_path=os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'index.ndx'),
+        n_max_warnings=2,
+    )
+
+    # Create one working directory for each parallel MiMiC process. The
+    # MiMiCPotential class requires the working directories to exist.
+    root_mimic_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
+    mimic_working_dir_paths = []
+    for i in range(batch_size):
+        dir_path = os.path.join(root_mimic_working_dir_path, f'batch-{i}')
+        mimic_working_dir_paths.append(dir_path)
+        os.makedirs(dir_path, exist_ok=True)
+
+    potential_energy_func = MiMiCPotential(
+        cpmd_cmd=cpmd,
+        mdrun_cmd=mdrun,
+        grompp_cmd=grompp,
+        gromacs_to_cpmd_atom_indices=gromacs_to_cpmd_atom_indices,
+        launcher=srun_launcher,
+        positions_unit=UNIT.angstrom,
+        energy_unit=UNIT.kJ/UNIT.mole,
+        working_dir_path=mimic_working_dir_paths,
+        cleanup_working_dir=cleanup_mimic_working_dir,
+        parallelization_strategy=parallelization_strategy,
+        launcher_kwargs={'stdout': subprocess.PIPE},
+        n_attempts=10,
+        on_unconverged='nan',
+        on_local_error='raise',
+    )
+
+    return potential_energy_func
 
 
 # =============================================================================
@@ -381,7 +460,7 @@ class TFEPMap(MixedMAFMap):
 # MAIN
 # =============================================================================
 
-def train_tfep_map(edge, state, phase, debug=False, seed=None):
+def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
     """Train the normalizing flow and saves all the single-point potential energies."""
     # Use double throughout since the NN is not the bottleneck in memory/speed.
     torch.set_default_dtype(torch.float64)
@@ -436,19 +515,6 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
     n_cpus_per_node = n_cpus_per_task * n_tasks_per_node
     torch.set_num_threads(n_cpus_per_node)
 
-    # Create SRunLauncher.
-    # TODO: CHECK IF THE FOLLOWING IS STILL A PROBLEM (AND BENCHMARK OTHER SOLUTIONS).
-    # For some reason GROMACS crashes it it gets a full node so we run each mimic
-    # run on a single node and assign 1 task to GROMACS and all the rest to CPMD.
-    srun_launcher = SRunLauncher(
-        # Maximum time allocated to a single MiMiC execution before it's considered crashed and restarted.
-        time='0-00:15:00',
-        n_nodes=1,  # srun --nodes
-        n_tasks=[n_tasks_per_node-1, 1],  # srun --ntasks
-        n_cpus_per_task=n_cpus_per_task,
-        multiprog=True,
-    )
-
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
     repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
@@ -461,69 +527,27 @@ def train_tfep_map(edge, state, phase, debug=False, seed=None):
         structure_file_path = os.path.join(repeat_dir_path, 'eqout.gro')
         trajectory_file_paths.append(os.path.join(repeat_dir_path, 'traj.trr'))
 
-    # Load the atom map.
-    with open(os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'gmx_to_cpmd_atom_indices.json'), 'r') as f:
-        # JSON saves keys always as strings. Convert them to integers.
-        gromacs_to_cpmd_atom_indices = json.load(f)
-        gromacs_to_cpmd_atom_indices = {int(k): v for k, v in gromacs_to_cpmd_atom_indices.items()}
-
     # Collect various paths to input files/directories.
     if phase == 'water':
         top_input_file_path = os.path.join(TOPOLOGY_DIR_PATH.format(**format_kwargs), 'topol_water.top')
     else:
         top_input_file_path = os.path.join(TOPOLOGY_DIR_PATH.format(**format_kwargs), 'topol_amber.top')
 
-    # Configure CPMD/GROMACS potential energy function.
-    # TODO: DO WE NEED --pin on IN GROMACS? CHECK THIS WITH BENCHMARKS.
-    # TODO: DO WE NEED TO SET MANUALLY SOMEWHERE THE NET CHARGE OR THE TOTAL NUMBER OF ELECTRONS IN THE CPMD INPUT?
-    cpmd = Cpmd(
-        os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'cpmd.inp'),
-        '/p/usersoftware/ias-5/ARCHIVE/CPMD/PP/',
-        executable_path='cpmd.x',
-    )
-    mdrun = GmxMdrun(
-        executable_path='gmx_mpi_d',
-        tpr_input_file_path=None,
-        default_file_name='gromacs',
-        n_omp_threads_per_mpi_rank=n_cpus_per_task,
-    )
-    grompp = GmxGrompp(
-        executable_path='gmx_mpi_d',
-        mdp_input_file_path=os.path.join(MIMIC_MDP_DIR_PATH, f'state{state}.mdp'),
-        structure_input_file_path=structure_file_path,
-        top_input_file_path=top_input_file_path,
-        index_input_file_path=os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'index.ndx'),
-        n_max_warnings=2,
-    )
-
-    # Create one working directory for each parallel MiMiC process. The
-    # MiMiCPotential class requires the working directories to exist.
-    root_mimic_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
-    mimic_working_dir_paths = []
-    for i in range(batch_size):
-        dir_path = os.path.join(root_mimic_working_dir_path, f'batch-{i}')
-        mimic_working_dir_paths.append(dir_path)
-        os.makedirs(dir_path, exist_ok=True)
-
     # We create one parallel process responsible to launch a MiMiC process per node.
     with create_parallelization_strategy(n_nodes, batch_size, serial=serial) as parallelization_strategy:
-        potential_energy_func = MiMiCPotential(
-            cpmd_cmd=cpmd,
-            mdrun_cmd=mdrun,
-            grompp_cmd=grompp,
-            gromacs_to_cpmd_atom_indices=gromacs_to_cpmd_atom_indices,
-            launcher=srun_launcher,
-            positions_unit=UNIT.angstrom,
-            energy_unit=UNIT.kJ/UNIT.mole,
-            working_dir_path=mimic_working_dir_paths,
-            cleanup_working_dir=cleanup_mimic_working_dir,
-            parallelization_strategy=parallelization_strategy,
-            launcher_kwargs={'stdout': subprocess.PIPE},
-            n_attempts=10,
-            on_unconverged='nan',
-            on_local_error='raise',
-        )
-        # potential_energy_func = MockPotential()  # TODO: DE-COMMENT ME TO TEST LOCALLY WITHOUT MIMIC
+        if potential == 'mock':
+            potential_energy_func = MockPotential()
+        elif potential == 'dft':
+            potential_energy_func = create_mimic_potential(
+                batch_size,
+                n_cpus_per_task,
+                parallelization_strategy,
+                root_output_dir_path,
+                structure_file_path,
+                top_input_file_path,
+                format_kwargs,
+                cleanup_mimic_working_dir,
+            )
 
         # Create the model.
         tfep_map = TFEPMap(
@@ -694,6 +718,8 @@ if __name__ == '__main__':
                         help='The alchemical state to reweight (i.e., "A" or "B").')
     parser.add_argument('--phase', type=str, dest='phase',
                         help='The phase to reweight (i.e., "protein" or "water")')
+    parser.add_argument('--potential', type=str, dest='potential',
+                        help='One between "mock", "dft", and "ml". The potential energy function.')
     parser.add_argument('--df', dest='compute_df', action='store_true',
                         help='Use the cached potential to compute the free energy difference.')
     parser.add_argument('--debug', dest='debug', action='store_true',
@@ -714,6 +740,7 @@ if __name__ == '__main__':
     if args.compute_df:
         del args.compute_df
         del args.debug
+        del args.potential
         run_tfep_analysis(**vars(args))
     else:
         del args.compute_df
