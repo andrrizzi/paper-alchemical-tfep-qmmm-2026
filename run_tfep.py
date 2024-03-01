@@ -39,6 +39,7 @@ from typing import Optional
 import lightning
 import logging
 import MDAnalysis
+import MDAnalysis.transformations
 import numpy as np
 import pint
 import scipy.stats
@@ -49,8 +50,10 @@ import tfep.analysis
 import tfep.io
 import tfep.loss
 from tfep.potentials.base import PotentialBase
-from tfep.potentials.mimic import MiMiCPotential, Cpmd, GmxMdrun, GmxGrompp
+from tfep.potentials.openmm import OpenMMPotential
+from tfep.potentials.tblite import TBLitePotential
 from tfep.utils.cli import SRunLauncher
+from tfep.utils.misc import atom_to_flattened_indices
 from tfep.utils.parallel import ProcessPoolStrategy, SerialStrategy
 
 
@@ -92,13 +95,18 @@ ROOT_TFEP_OUTPUT_DIR_PATH_DEBUG = os.path.join(EDGE_DIR_PATH, 'tfep-debug', 'sta
 UNIT = pint.UnitRegistry()
 
 # Thermodynamic variable of the simulation.
-TEMPERATURE = 300.0 * UNIT.kelvin
+TEMPERATURE = 298.0 * UNIT.kelvin
 KT = TEMPERATURE * UNIT.molar_gas_constant
 
 
 # =============================================================================
 # PARALLELIZATION UTILS
 # =============================================================================
+
+def set_worker_default_dtype(worker):
+    """Passed as init function to DataLoader workers."""
+    torch.set_default_dtype(torch.double)
+
 
 def set_global_srun_options(queue):
     """Assign a node index to each parallel process running MiMiC and shared srun options."""
@@ -139,7 +147,48 @@ class MockPotential(PotentialBase):
         return x.sum(dim=1)
 
 
-def create_mimic_potential(
+class SQMMMPotential(PotentialBase):
+
+    DEFAULT_ENERGY_UNIT = 'kJ/mol'
+    DEFAULT_POSITIONS_UNIT = 'angstrom'
+
+    def __init__(self, full_top_input_file_path, ligand_top_input_file_path, parallelization_strategy):
+        positions_unit = UNIT.angstrom
+        energy_unit = UNIT.kJ/UNIT.mole
+
+        super().__init__(positions_unit=positions_unit, energy_unit=energy_unit)
+
+        self.register_buffer('ligand_dof_indices', None)  # Initialized in TFEPMap.setup()
+
+        self.full_mm = OpenMMPotential(
+            openmm_context=full_top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+            positions_unit=positions_unit,
+            energy_unit=energy_unit,
+            precompute_gradient=True,
+        )
+        self.ligand_mm = OpenMMPotential(
+            openmm_context=ligand_top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+            positions_unit=positions_unit,
+            energy_unit=energy_unit,
+            precompute_gradient=True,
+        )
+        self.ligand_qm = TBLitePotential(
+            method='GFN2-xTB',
+            numbers=None,  # This is also initialized in TFEPMap.setup()
+            positions_unit=positions_unit,
+            energy_unit=energy_unit,
+            precompute_gradient=True,
+            parallelization_strategy=parallelization_strategy,
+        )
+
+    def forward(self, batch_positions, batch_cell):
+        energy_full_mm = self.full_mm(batch_positions, batch_cell)
+        energy_ligand_mm = self.ligand_mm(batch_positions[:, self.ligand_dof_indices])
+        energy_ligand_qm = self.ligand_qm(batch_positions[:, self.ligand_dof_indices])
+        return energy_full_mm - energy_ligand_mm + energy_ligand_qm
+
+
+def configure_mimic_potential(
         batch_size,
         n_tasks_per_node,
         n_cpus_per_task,
@@ -148,9 +197,12 @@ def create_mimic_potential(
         structure_file_path,
         top_input_file_path,
         paths_format_kwargs,
+        root_mimic_working_dir_path,
         cleanup_mimic_working_dir,
 ):
     """Create a MiMiCPotential object."""
+    from tfep.potentials.mimic import MiMiCPotential, Cpmd, GmxMdrun, GmxGrompp
+
     # Load the atom map.
     with open(os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'gmx_to_cpmd_atom_indices.json'), 'r') as f:
         # JSON saves keys always as strings. Convert them to integers.
@@ -191,7 +243,6 @@ def create_mimic_potential(
 
     # Create one working directory for each parallel MiMiC process. The
     # MiMiCPotential class requires the working directories to exist.
-    root_mimic_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
     mimic_working_dir_paths = []
     for i in range(batch_size):
         dir_path = os.path.join(root_mimic_working_dir_path, f'batch-{i}')
@@ -216,6 +267,57 @@ def create_mimic_potential(
     )
 
     return potential_energy_func
+
+
+def configure_openmm_context(top_file_path, universe, mlmm, periodic):
+    """Create the System with the ML/MM potential."""
+    import openmm
+    import openmm.app
+    import openmm.unit
+
+    from openmmml import MLPotential
+
+    if periodic:
+        box_vectors = universe.trajectory[0].triclinic_dimensions / 10
+        nonbonded_method = openmm.app.PME
+    else:
+        box_vectors = None
+        nonbonded_method = openmm.app.NoCutoff
+
+    # Load GROMACS topology file. MDAnalysis gives the box vectors in Angstroms
+    # while OpenMM takes nanometers.
+    top = openmm.app.GromacsTopFile(
+        top_file_path,
+        periodicBoxVectors=box_vectors,
+        includeDir=os.path.join(SCRIPT_DIR_PATH, 'topol_shared'),
+    )
+
+    # Create MM system.
+    system = top.createSystem(
+        nonbondedMethod=nonbonded_method,
+        nonbondedCutoff=1.1*openmm.unit.nanometer,
+        constraints=None,
+        rigidWater=False,
+        switchDistance=1.*openmm.unit.nanometer,
+        ewaldErrorTolerance=1e-5,
+    )
+
+    if mlmm:
+        # Model with ML all non-dummy ligand's atoms.
+        ligand_atoms = universe.select_atoms('resname MOL')
+        ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
+
+        # Create ML system.
+        system = MLPotential('ani2x').createMixedSystem(top.topology, system, ligand_atom_indices)
+
+    # Create context.
+    context = openmm.Context(
+        system,
+        openmm.VerletIntegrator(1.0*openmm.unit.femtoseconds),
+        openmm.Platform.getPlatformByName('CUDA' if torch.cuda.is_available() else 'CPU'),
+    )
+
+    return context
 
 
 # =============================================================================
@@ -361,6 +463,7 @@ class TFEPMap(MixedMAFMap):
             coordinates_file_path: str | Sequence[str],
             batch_size: int,
             tfep_logger_dir_path: str,
+            dataloader_num_workers: int,
     ):
         """Constructor.
 
@@ -377,13 +480,26 @@ class TFEPMap(MixedMAFMap):
             the trajectories are concatenated into a single large dataset. The
             file(s) can be in `any format supported by MDAnalysis <https://docs.mdanalysis.org/stable/documentation_pages/coordinates/init.html#id2>`__
             which is automatically detected from the file extension.
-        batch_size : int, optional
+        batch_size : int
             The batch size.
-        tfep_logger_dir_path : str, optional
+        tfep_logger_dir_path : str
             The path where to save TFEP-related information (potential energies,
             sample indices, etc.).
+        dataloader_num_workers : int
+            Number of parallel ``DataLoader`` workers used to load batches from
+            the disk.
 
         """
+        if dataloader_num_workers > 0:
+            dataloader_kwargs = dict(
+                num_workers=dataloader_num_workers,
+                worker_init_fn=set_worker_default_dtype,
+                pin_memory=True,
+                persistent_workers=True,
+            )
+        else:
+            dataloader_kwargs = None
+
         super().__init__(
             potential_energy_func=potential_energy_func,
             topology_file_path=topology_file_path,
@@ -395,14 +511,109 @@ class TFEPMap(MixedMAFMap):
             origin_atom=None,  # Determined automatically in determine_atom_indices.
             axes_atoms=None,  # Determined automatically in determine_atom_indices.
             tfep_logger_dir_path=tfep_logger_dir_path,
+            dataloader_kwargs=dataloader_kwargs,
             auto_reference_frame=False,
             n_maf_layers=6,
         )
 
+    def setup(self, *args, **kwargs):
+        super().setup(*args, **kwargs)
+
+        # Configure OpenMM potential.
+        if isinstance(self._potential_energy_func, OpenMMPotential):
+            # The OpenMM Context needs to be created on the device used.
+            self._potential_energy_func.openmm_context = configure_openmm_context(
+                self._potential_energy_func.openmm_context,  # This is now the path to the top file.
+                self.dataset.universe,
+                mlmm=True,
+                periodic=True,
+            )
+        elif isinstance(self._potential_energy_func, SQMMMPotential):
+            # Create a new System for the full system.
+            self._potential_energy_func.full_mm.openmm_context = configure_openmm_context(
+                self._potential_energy_func.full_mm.openmm_context,  # This is now the path to the top file.
+                self.dataset.universe,
+                mlmm=False,
+                periodic=True,
+            )
+
+            # Create a new System for the ligand only.
+            self._potential_energy_func.ligand_mm.openmm_context = configure_openmm_context(
+                self._potential_energy_func.ligand_mm.openmm_context,  # This is now the path to the top file.
+                self.dataset.universe,
+                mlmm=False,
+                periodic=False,
+            )
+
+            # Find the ligand's atoms.
+            ligand_atoms = self.dataset.universe.select_atoms('resname MOL')
+            ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
+            self._potential_energy_func.ligand_dof_indices = atom_to_flattened_indices(torch.tensor(ligand_atom_indices))
+
+            # Convert element symbols to numbers for tblite.
+            element_to_number = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'F': 9}
+            ligand_elements = [a.element.upper() for a in ligand_atoms if not a.type.startswith('DUM')]
+            numbers = np.array([element_to_number[x] for x in ligand_elements])
+            self._potential_energy_func.ligand_qm.numbers = numbers
+
+        # OpenMM requires unwrapped coordinates. However, MixedMAFMap goes
+        # through the whole trajectory to determine the limits of Cartesian
+        # coordinates and we go through the trajectory again to determine
+        # the conditioning atoms, which takes forever with the unwrap()
+        # transformation so we add it at the end of setup().
+        if isinstance(self._potential_energy_func, OpenMMPotential) or isinstance(self._potential_energy_func, SQMMMPotential):
+            self.dataset.universe.trajectory.add_transformations(
+                MDAnalysis.transformations.unwrap(self.dataset.universe.atoms))
+
+    def create_universe(self):
+        universe = super().create_universe()
+
+        special_types = {
+            'DUM_f': 'F',
+            'DUM_ha': 'H',
+            'DUM_hn': 'H',
+            'amber99_338': 'Na',
+            'amber99_333': 'Cl',
+        }
+
+        # Infer atom elements from types.
+        atom_elements = []
+        for atom in universe.atoms:
+            try:
+                element = special_types[atom.type]
+            except KeyError:
+                element = atom.type[0].upper()
+            atom_elements.append(element)
+        universe.del_TopologyAttr('element')
+        universe.add_TopologyAttr('element', atom_elements)
+
+        return universe
+
     def create_dataset(self):
-        # TODO: This aggregates multiple repeats of different lengths. Should/how do we truncate them?
-        # TODO: Should we subsample and/or remove the first part of the trajectory?
-        return super().create_dataset()
+        # Remove the first 2ns from each repeat.
+        dataset = super().create_dataset()
+
+        # This assumes that each repeat is 12ns long and that we save every 5ps.
+        n_samples_per_repeat = 2401
+        assert len(dataset) % n_samples_per_repeat == 0
+        n_repeats = len(dataset) // n_samples_per_repeat
+
+        # The first indices to take for each repeat.
+        first_idx = round(2000 / 5) + 1  # 2ns / 5 ps
+        repeat_start_indices = [n_samples_per_repeat*i + first_idx for i in range(n_repeats)]
+
+        # Append last index of last repeat to simplify the for loop.
+        repeat_start_indices.append(len(dataset.universe.trajectory))
+        indices = []
+        for repeat_idx, repeat_start_idx in enumerate(repeat_start_indices[:-1]):
+            repeat_indices = range(repeat_start_idx+first_idx, repeat_start_indices[repeat_idx+1])
+            indices.extend(list(repeat_indices))
+
+        # Subsample dataset.
+        dataset = tfep.io.TrajectorySubset(dataset, indices)
+
+        logger.info('Found a total of ' + str(len(dataset)) + ' samples')
+        return dataset
 
     def determine_atom_indices(self):
         """Extends base class to automatically determine conditioning and reference atoms
@@ -463,7 +674,11 @@ class TFEPMap(MixedMAFMap):
 def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
     """Train the normalizing flow and saves all the single-point potential energies."""
     # Use double throughout since the NN is not the bottleneck in memory/speed.
-    torch.set_default_dtype(torch.float64)
+    set_worker_default_dtype(worker=None)
+    torch.multiprocessing.set_start_method('forkserver')
+
+    # Whether to accellerate ML potential on GPU.
+    use_gpu = (potential in {'ml', 'sqm'}) and torch.cuda.is_available()
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(edge=edge, state=state, phase=phase)
@@ -471,14 +686,14 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
     # Configure calculation depending on whether we are in debug mode or not.
     if not debug:
         # Training batch size.
-        batch_size = 16
+        batch_size = 32
 
         # Perform a single-epoch training.
         max_epochs = 1
-        max_steps = None
+        max_steps = -1
 
         # Whether MiMiC working directory is deleted at the end of execution.
-        cleanup_mimic_working_dir = True
+        cleanup_mimic_working_dir = potential == 'dft'
 
         # Type of profiling run by PyTorch Lightning.
         # See https://lightning.ai/docs/pytorch/stable/tuning/profiler.html
@@ -489,7 +704,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
 
         # Whether to run multiple instances of MiMiC to compute single-point
         # energies and forces serially or in parallel.
-        serial = False
+        serial = False if potential in {'dft', 'sqm'} else True
     else:
         # Debug configuration.
         batch_size = 1
@@ -537,8 +752,22 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
     with create_parallelization_strategy(n_nodes, batch_size, serial=serial) as parallelization_strategy:
         if potential == 'mock':
             potential_energy_func = MockPotential()
+        elif potential == 'ml':
+            potential_energy_func = OpenMMPotential(
+                openmm_context=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+                positions_unit=UNIT.angstrom,
+                energy_unit=UNIT.kJ/UNIT.mole,
+                precompute_gradient=True,
+            )
+        elif potential == 'sqm':
+            potential_energy_func = SQMMMPotential(
+                full_top_input_file_path=top_input_file_path,
+                ligand_top_input_file_path=os.path.join(SCRIPT_DIR_PATH, 'vacuum', 'lig_p38a_2g', 'MOL.top'),
+                parallelization_strategy=parallelization_strategy,
+            )
         elif potential == 'dft':
-            potential_energy_func = create_mimic_potential(
+            root_mimic_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
+            potential_energy_func = configure_mimic_potential(
                 batch_size,
                 n_tasks_per_node,
                 n_cpus_per_task,
@@ -547,6 +776,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
                 structure_file_path,
                 top_input_file_path,
                 format_kwargs,
+                root_mimic_working_dir_path,
                 cleanup_mimic_working_dir,
             )
 
@@ -558,6 +788,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
             coordinates_file_path=trajectory_file_paths,
             batch_size=batch_size,
             tfep_logger_dir_path=os.path.join(root_output_dir_path, 'tfep_logs'),
+            dataloader_num_workers=2,
         )
 
         # Train.
@@ -568,8 +799,9 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
             save_on_train_epoch_end=True,  # Save checkpoint at the end of an epoch.
         )
         trainer = lightning.Trainer(
-            accelerator='cpu',
-            strategy='single_device',  # Run PyTorch on a single node (and MiMiC on multiple nodes).
+            accelerator='cuda' if use_gpu else 'cpu',
+            # With MiMiC on multiple nodes, run PyTorch on a single node.
+            strategy='auto' if use_gpu else 'single_device',
             logger=True,  # Lightning logging (e.g., loss function).
             callbacks=[checkpoint_callback],
             max_epochs=max_epochs,
@@ -587,8 +819,8 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
 
 def run_tfep_analysis(edge, state, phase):
     """Compute the free energy."""
-    # TODO: DOUBLE CHECK THESE TWO
     ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
+    # TODO: DOUBLE CHECK THIS. IT MIGHT BE DIFFERENT FOR PROTEIN AND WATER.
     gmx_energy_potential_idx = 10  # Index selecting "Potential" with gmx energy.
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
@@ -596,7 +828,7 @@ def run_tfep_analysis(edge, state, phase):
 
     # Read the data in the TFEP cache (DFT potentials).
     tfep_cache_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(**format_kwargs), 'tfep_logs')
-    tfep_cache = tfep.io.TFEPCache(tfep_cache_dir_path)
+    tfep_cache = tfep.io.TFEPLogger(tfep_cache_dir_path)
     data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
     # Find all repeats and order them by repeat index.
@@ -622,13 +854,14 @@ def run_tfep_analysis(edge, state, phase):
 
         # Read all the reference potentials from the XVG.
         with open(ref_potentials_file_path, 'r') as f:
-            ref_potentials = np.loadtxt(f, usecols=ref_energy_col_idx)
-
-        # Filter out the reference potentials that have not been computed.
-        ref_potentials.append(torch.tensor(ref_potentials[data['trajectory_sample_index'].numpy()]))
+            repeat_ref_potentials = np.loadtxt(f, usecols=ref_energy_col_idx, comments=['#', '@'])
+        ref_potentials.append(torch.from_numpy(repeat_ref_potentials))
 
     # Transform into a single array.
     ref_potentials = torch.cat(ref_potentials)
+
+    # Filter out the reference potentials that have not been computed.
+    ref_potentials = ref_potentials[data['trajectory_sample_index']]
 
     # Potentials and log_det_Js in the tfep cache are stored in in units of kT
     # while energies in GROMACS are store in kJ/mol.
@@ -720,7 +953,7 @@ if __name__ == '__main__':
     parser.add_argument('--phase', type=str, dest='phase',
                         help='The phase to reweight (i.e., "protein" or "water")')
     parser.add_argument('--potential', type=str, dest='potential',
-                        help='One between "mock", "dft", and "ml". The potential energy function.')
+                        help='One between "mock", "dft", "sqm", and "ml". The potential energy function.')
     parser.add_argument('--df', dest='compute_df', action='store_true',
                         help='Use the cached potential to compute the free energy difference.')
     parser.add_argument('--debug', dest='debug', action='store_true',
@@ -735,7 +968,7 @@ if __name__ == '__main__':
         random.seed(args.seed)
         np.random.seed(args.seed)
         torch.manual_seed(args.seed)
-        del args.seed
+    del args.seed
 
     # Either train and evaluate potential energies or compute the free energy estimate.
     if args.compute_df:
