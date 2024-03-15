@@ -9,13 +9,13 @@ Run TFEP on the alchemical calculations.
 
 Examples:
 
-    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein
+    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --potential dft
 
 For debugging training
 
-    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --debug
+    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --potential mock --debug
 
-For computing (after training the free energy correction>
+For computing (after training the free energy correction)
 
     python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --df
 
@@ -310,11 +310,18 @@ def configure_openmm_context(top_file_path, universe, mlmm, periodic):
         # Create ML system.
         system = MLPotential('ani2x').createMixedSystem(top.topology, system, ligand_atom_indices)
 
+    # Configure platform.
+    if torch.cuda.is_available():
+        platform = openmm.Platform.getPlatformByName('CUDA')
+        platform.setPropertyDefaultValue('Precision', 'double')
+    else:
+        platform = openmm.Platform.getPlatformByName('CPU')
+
     # Create context.
     context = openmm.Context(
         system,
         openmm.VerletIntegrator(1.0*openmm.unit.femtoseconds),
-        openmm.Platform.getPlatformByName('CUDA' if torch.cuda.is_available() else 'CPU'),
+        platform,
     )
 
     return context
@@ -603,10 +610,10 @@ class TFEPMap(MixedMAFMap):
         repeat_start_indices = [n_samples_per_repeat*i + first_idx for i in range(n_repeats)]
 
         # Append last index of last repeat to simplify the for loop.
-        repeat_start_indices.append(len(dataset.universe.trajectory))
+        repeat_start_indices.append(len(dataset.universe.trajectory) + first_idx)
         indices = []
         for repeat_idx, repeat_start_idx in enumerate(repeat_start_indices[:-1]):
-            repeat_indices = range(repeat_start_idx+first_idx, repeat_start_indices[repeat_idx+1])
+            repeat_indices = range(repeat_start_idx, repeat_start_indices[repeat_idx+1]-first_idx)
             indices.extend(list(repeat_indices))
 
         # Subsample dataset.
@@ -730,6 +737,10 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
     n_cpus_per_node = n_cpus_per_task * n_tasks_per_node
     torch.set_num_threads(n_cpus_per_node)
 
+    # All structure files should have the same topology information. We take that
+    # of the NVT simulation. The coordinates are read from the trajectory files.
+    structure_file_path = os.path.join(EDGE_DIR_PATH, 'eq_nvt', 'state{state}_{phase}', 'eqnvtout.gro').format(**format_kwargs)
+
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
     repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
@@ -737,9 +748,6 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
     # We aggregate the trajectories of all repeats.
     trajectory_file_paths = []
     for repeat_dir_path in repeat_dir_paths:
-        # All structure files should have the same topology information. We take that
-        # of the last repeat. The coordinates are read from the trajectory files.
-        structure_file_path = os.path.join(repeat_dir_path, 'eqout.gro')
         trajectory_file_paths.append(os.path.join(repeat_dir_path, 'traj.trr'))
 
     # Collect various paths to input files/directories.
