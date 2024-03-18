@@ -699,7 +699,7 @@ class TFEPMap(MixedMAFMap):
 # MAIN
 # =============================================================================
 
-def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
+def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
     """Train the normalizing flow and saves all the single-point potential energies."""
     # Use double throughout since the NN is not the bottleneck in memory/speed.
     set_worker_default_dtype(worker=None)
@@ -845,7 +845,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
         shutil.rmtree(root_mimic_working_dir_path)
 
 
-def run_tfep_analysis(edge, state, phase):
+def run_estimate(edge, state, phase):
     """Compute the free energy."""
     ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
     # TODO: DOUBLE CHECK THIS. IT MIGHT BE DIFFERENT FOR PROTEIN AND WATER.
@@ -1014,6 +1014,6 @@ if __name__ == '__main__':
     subprogram = args.subprogram
     del args.subprogram
     if subprogram == 'train':
-        train_tfep_map(**vars(args))
+        run_train(**vars(args))
     else:
-        run_tfep_analysis(**vars(args))
+        run_estimate(**vars(args))
