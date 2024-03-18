@@ -9,15 +9,15 @@ Run TFEP on the alchemical calculations.
 
 Examples:
 
-    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --potential dft
+    python run_tfep.py train --edge p38a_2g_p38a_2f --state A --phase protein --potential dft
 
 For debugging training
 
-    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --potential mock --debug
+    python run_tfep.py train --edge p38a_2g_p38a_2f --state A --phase protein --potential mock --debug
 
 For computing (after training the free energy correction)
 
-    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --df
+    python run_tfep.py estimate --edge p38a_2g_p38a_2f --state A --phase protein
 
 """
 
