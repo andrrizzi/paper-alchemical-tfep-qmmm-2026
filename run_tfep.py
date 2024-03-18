@@ -971,23 +971,35 @@ def run_tfep_analysis(edge, state, phase):
 if __name__ == '__main__':
     # The arguments passed through the command line overwrite the SLURM variables.
     import argparse
+
+    # Main parser.
     parser = argparse.ArgumentParser()
 
-    # Options for both standard and targeted reweighting.
-    parser.add_argument('--edge', type=str, dest='edge',
+    # Parent parsers for shared arguments.
+    parent_parser = argparse.ArgumentParser(add_help=False)
+    parent_parser.add_argument('--edge', type=str, dest='edge',
                         help='The name of the edge (e.g., "p38a_2g_p38a_2f".')
-    parser.add_argument('--state', type=str, dest='state',
+    parent_parser.add_argument('--state', type=str, dest='state',
                         help='The alchemical state to reweight (i.e., "A" or "B").')
-    parser.add_argument('--phase', type=str, dest='phase',
+    parent_parser.add_argument('--phase', type=str, dest='phase',
                         help='The phase to reweight (i.e., "protein" or "water")')
-    parser.add_argument('--potential', type=str, dest='potential',
-                        help='One between "mock", "dft", "sqm", and "ml". The potential energy function.')
-    parser.add_argument('--df', dest='compute_df', action='store_true',
-                        help='Use the cached potential to compute the free energy difference.')
-    parser.add_argument('--debug', dest='debug', action='store_true',
-                        help='Set the training to run a single DFT calculation using a serial strategy and with profiling.')
-    parser.add_argument('--seed', type=int, dest='seed',
-                        help='The seed for numpy and pytorch.')
+    parent_parser.add_argument('--seed', type=int, dest='seed',
+                               help='The seed for numpy and pytorch.')
+
+    # Sub commands.
+    subparsers = parser.add_subparsers(required=True, dest='subprogram')
+    parser_train = subparsers.add_parser('train', parents=[parent_parser],
+                                         help='train the NN and evaluate the target potentials')
+    parser_estimate = subparsers.add_parser('estimate', parents=[parent_parser],
+                                         help='estimate the free energy from the "train" results.')
+
+    # train-only arguments.
+    parser_train.add_argument('--potential', type=str, dest='potential',
+                              help='One between "mock", "dft", "sqm", and "ml". The potential energy function.')
+    parser_train.add_argument('--debug', dest='debug', action='store_true',
+                              help='Set the training to run a single DFT calculation using a serial strategy and with profiling.')
+
+    # Parse.
     args = parser.parse_args()
 
     # Make sure the experiment is reproducible.
@@ -998,12 +1010,10 @@ if __name__ == '__main__':
         torch.manual_seed(args.seed)
     del args.seed
 
-    # Either train and evaluate potential energies or compute the free energy estimate.
-    if args.compute_df:
-        del args.compute_df
-        del args.debug
-        del args.potential
-        run_tfep_analysis(**vars(args))
-    else:
-        del args.compute_df
+    # Execute subprogram.
+    subprogram = args.subprogram
+    del args.subprogram
+    if subprogram == 'train':
         train_tfep_map(**vars(args))
+    else:
+        run_tfep_analysis(**vars(args))
