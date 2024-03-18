@@ -152,7 +152,7 @@ class SQMMMPotential(PotentialBase):
     DEFAULT_ENERGY_UNIT = 'kJ/mol'
     DEFAULT_POSITIONS_UNIT = 'angstrom'
 
-    def __init__(self, full_top_input_file_path, ligand_top_input_file_path, parallelization_strategy):
+    def __init__(self, top_input_file_path, parallelization_strategy):
         positions_unit = UNIT.angstrom
         energy_unit = UNIT.kJ/UNIT.mole
 
@@ -160,32 +160,27 @@ class SQMMMPotential(PotentialBase):
 
         self.register_buffer('ligand_dof_indices', None)  # Initialized in TFEPMap.setup()
 
-        self.full_mm = OpenMMPotential(
-            openmm_context=full_top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+        self.mm = OpenMMPotential(
+            openmm_context=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
             positions_unit=positions_unit,
             energy_unit=energy_unit,
             precompute_gradient=True,
         )
-        self.ligand_mm = OpenMMPotential(
-            openmm_context=ligand_top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
-            positions_unit=positions_unit,
-            energy_unit=energy_unit,
-            precompute_gradient=True,
-        )
-        self.ligand_qm = TBLitePotential(
+        self.qm = TBLitePotential(
             method='GFN2-xTB',
             numbers=None,  # This is also initialized in TFEPMap.setup()
             positions_unit=positions_unit,
             energy_unit=energy_unit,
             precompute_gradient=True,
             parallelization_strategy=parallelization_strategy,
+            verbosity=0,
+            return_nan_on_failure=True,
         )
 
     def forward(self, batch_positions, batch_cell):
-        energy_full_mm = self.full_mm(batch_positions, batch_cell)
-        energy_ligand_mm = self.ligand_mm(batch_positions[:, self.ligand_dof_indices])
-        energy_ligand_qm = self.ligand_qm(batch_positions[:, self.ligand_dof_indices])
-        return energy_full_mm - energy_ligand_mm + energy_ligand_qm
+        energy_mm = self.mm(batch_positions, batch_cell)
+        energy_qm = self.qm(batch_positions[:, self.ligand_dof_indices])
+        return energy_mm + energy_qm
 
 
 def configure_mimic_potential(
@@ -269,32 +264,30 @@ def configure_mimic_potential(
     return potential_energy_func
 
 
-def configure_openmm_context(top_file_path, universe, mlmm, periodic):
-    """Create the System with the ML/MM potential."""
+def configure_openmm_context(top_file_path, universe, mlmm):
+    """Create the System with the ML/MM potential.
+
+    If ML/MM is True, the ligand is represented using an ML potential. Otherwise,
+    the ligand is removed (since it is assumed to be modeled by QM).
+
+    """
     import openmm
     import openmm.app
     import openmm.unit
 
     from openmmml import MLPotential
 
-    if periodic:
-        box_vectors = universe.trajectory[0].triclinic_dimensions / 10
-        nonbonded_method = openmm.app.PME
-    else:
-        box_vectors = None
-        nonbonded_method = openmm.app.NoCutoff
-
     # Load GROMACS topology file. MDAnalysis gives the box vectors in Angstroms
     # while OpenMM takes nanometers.
     top = openmm.app.GromacsTopFile(
         top_file_path,
-        periodicBoxVectors=box_vectors,
+        periodicBoxVectors=universe.trajectory[0].triclinic_dimensions / 10,
         includeDir=os.path.join(SCRIPT_DIR_PATH, 'topol_shared'),
     )
 
     # Create MM system.
     system = top.createSystem(
-        nonbondedMethod=nonbonded_method,
+        nonbondedMethod=openmm.app.PME,
         nonbondedCutoff=1.1*openmm.unit.nanometer,
         constraints=None,
         rigidWater=False,
@@ -302,13 +295,82 @@ def configure_openmm_context(top_file_path, universe, mlmm, periodic):
         ewaldErrorTolerance=1e-5,
     )
 
-    if mlmm:
-        # Model with ML all non-dummy ligand's atoms.
-        ligand_atoms = universe.select_atoms('resname MOL')
-        ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
+    # OpenMM positions must have whole molecules, but GROMACS cuts bonds across
+    # boundary conditions in the trr files. MDAnalysis has an unwrap() transform
+    # to fix it but it's very slow. Instead we turn on boundary conditions in OpenMM.
+    forces = system.getForces()
+    for force in forces:
+        if force.__class__.__name__ in {'HarmonicBondForce', 'HarmonicAngleForce', 'PeriodicTorsionForce'}:
+            force.setUsesPeriodicBoundaryConditions(True)
+        elif isinstance(force, openmm.NonbondedForce):
+            force.setExceptionsUsePeriodicBoundaryConditions(True)
 
+    # Set treatments of the ligand atoms (except for dummy atoms).
+    ligand_atoms = universe.select_atoms('resname MOL')
+    ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
+    if mlmm:
         # Create ML system.
         system = MLPotential('ani2x').createMixedSystem(top.topology, system, ligand_atom_indices)
+    else:
+        ligand_atom_indices_set = set(ligand_atom_indices)
+
+        # Remove all ligand-ligand interactions.
+        forces = system.getForces()
+        force_indices_to_remove = []
+        for force_idx, force in enumerate(forces):
+            # Bonds.
+            if isinstance(force, openmm.HarmonicBondForce):
+                copied_force = openmm.HarmonicBondForce()
+                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
+                for bond_idx in range(force.getNumBonds()):
+                    pars = force.getBondParameters(bond_idx)
+                    # Add the interaction only if all particles belong to the ligand.
+                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:2]]):
+                        copied_force.addBond(*pars)
+
+            # Angles.
+            elif isinstance(force, openmm.HarmonicAngleForce):
+                copied_force = openmm.HarmonicAngleForce()
+                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
+                for angle_idx in range(force.getNumAngles()):
+                    pars = force.getAngleParameters(angle_idx)
+                    # Add the interaction only if all particles belong to the ligand.
+                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:3]]):
+                        copied_force.addAngle(*pars)
+
+            # Torsions.
+            elif isinstance(force, openmm.PeriodicTorsionForce):
+                copied_force = openmm.PeriodicTorsionForce()
+                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
+                for torsion_idx in range(force.getNumTorsions()):
+                    pars = force.getTorsionParameters(torsion_idx)
+                    # Add the interaction only if all particles belong to the ligand.
+                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:4]]):
+                        copied_force.addTorsion(*pars)
+
+            # Nonbonded.
+            elif isinstance(force, openmm.NonbondedForce):
+                # For the Nonbonded, we remove the ligand-ligand interactions by
+                # adding a bunch of exceptions. Note that with this implementation
+                # we remove also the ligand-ligand PME interactions, which we don't
+                # want but its effect is negligible.
+                for i, particle1 in enumerate(ligand_atom_indices[:-1]):
+                    for particle2 in ligand_atom_indices[i+1:]:
+                        force.addException(particle1, particle2, 0.0, 0.0, 0.0, replace=True)
+                # Do not remove this force.
+                continue
+
+            # Do not modify this force.
+            else:
+                continue
+
+            # Update system.
+            system.addForce(copied_force)
+            force_indices_to_remove.append(force_idx)
+
+        # Remove the old forces with the ligand-ligand interactions.
+        for force_idx in reversed(force_indices_to_remove):
+            system.removeForce(force_idx)
 
     # Configure platform.
     if torch.cuda.is_available():
@@ -420,11 +482,6 @@ def find_close_stable_atoms(
         in which the atom should be close to any mapped atom to be included in
         the conditioning atoms.
 
-    Returns
-    -------
-    indices : torch.Tensor
-        The indices (0-based) of the atoms.
-
     """
     distance_threshold_angstrom = distance_threshold.to(UNIT.angstrom).magnitude
 
@@ -436,7 +493,7 @@ def find_close_stable_atoms(
     )
 
     # We select up to ~500 frames to speed this up.
-    step = max(1, int(len(universe.trajectory) / 500))
+    step = max(1, int(len(universe.trajectory) / max_n_frames))
 
     # Count occurrences in which the atoms where close.
     n_frames = 0
@@ -450,12 +507,7 @@ def find_close_stable_atoms(
     atom_counts = np.array(atom_counts) / n_frames
     last_atom_idx = np.searchsorted(-atom_counts, -stability_threshold)
 
-    if last_atom_idx == 0:
-        indices = None
-    else:
-        indices = np.sort(atom_indices[:last_atom_idx])
-
-    return torch.tensor(indices)
+    return atom_indices, last_atom_idx
 
 
 class TFEPMap(MixedMAFMap):
@@ -519,7 +571,7 @@ class TFEPMap(MixedMAFMap):
             axes_atoms=None,  # Determined automatically in determine_atom_indices.
             tfep_logger_dir_path=tfep_logger_dir_path,
             dataloader_kwargs=dataloader_kwargs,
-            auto_reference_frame=False,
+            # auto_reference_frame=False,  # default
             n_maf_layers=6,
         )
 
@@ -533,25 +585,14 @@ class TFEPMap(MixedMAFMap):
                 self._potential_energy_func.openmm_context,  # This is now the path to the top file.
                 self.dataset.universe,
                 mlmm=True,
-                periodic=True,
             )
         elif isinstance(self._potential_energy_func, SQMMMPotential):
-            # Create a new System for the full system.
-            self._potential_energy_func.full_mm.openmm_context = configure_openmm_context(
-                self._potential_energy_func.full_mm.openmm_context,  # This is now the path to the top file.
+            # Create a new System for the full system minus the ligand.
+            self._potential_energy_func.mm.openmm_context = configure_openmm_context(
+                self._potential_energy_func.mm.openmm_context,  # This is now the path to the top file.
                 self.dataset.universe,
                 mlmm=False,
-                periodic=True,
             )
-
-            # Create a new System for the ligand only.
-            self._potential_energy_func.ligand_mm.openmm_context = configure_openmm_context(
-                self._potential_energy_func.ligand_mm.openmm_context,  # This is now the path to the top file.
-                self.dataset.universe,
-                mlmm=False,
-                periodic=False,
-            )
-
             # Find the ligand's atoms.
             ligand_atoms = self.dataset.universe.select_atoms('resname MOL')
             ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
@@ -561,16 +602,7 @@ class TFEPMap(MixedMAFMap):
             element_to_number = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'F': 9}
             ligand_elements = [a.element.upper() for a in ligand_atoms if not a.type.startswith('DUM')]
             numbers = np.array([element_to_number[x] for x in ligand_elements])
-            self._potential_energy_func.ligand_qm.numbers = numbers
-
-        # OpenMM requires unwrapped coordinates. However, MixedMAFMap goes
-        # through the whole trajectory to determine the limits of Cartesian
-        # coordinates and we go through the trajectory again to determine
-        # the conditioning atoms, which takes forever with the unwrap()
-        # transformation so we add it at the end of setup().
-        if isinstance(self._potential_energy_func, OpenMMPotential) or isinstance(self._potential_energy_func, SQMMMPotential):
-            self.dataset.universe.trajectory.add_transformations(
-                MDAnalysis.transformations.unwrap(self.dataset.universe.atoms))
+            self._potential_energy_func.qm.numbers = numbers
 
     def create_universe(self):
         universe = super().create_universe()
@@ -635,24 +667,13 @@ class TFEPMap(MixedMAFMap):
 
         """
         # Select atoms that are close (within 3 Angstrom) to the mapped atoms.
-        mapped_atoms_group = self.dataset.universe.select_atoms(self.MAPPED_ATOMS_SELECTION)
-        neighbor_atom_group = self.dataset.universe.select_atoms(
-            'around 3 group mapped', updating=True, mapped=mapped_atoms_group)
-
-        # We select up to ~500 frames to speed this up.
-        step = max(1, int(len(self.dataset.universe.trajectory) / 500))
-
-        # Count occurrences in which the atoms where close.
-        n_frames = 0
-        atom_counts = collections.Counter()
-        for ts in self.dataset.universe.trajectory[::step]:
-            atom_counts.update(neighbor_atom_group.ix)
-            n_frames += 1
-
-        # Select the ones staying closed to the mapped for at least 75% of the time.
-        atom_indices, atom_counts = zip(*atom_counts.most_common())
-        atom_counts = np.array(atom_counts) / n_frames
-        last_atom_idx = np.searchsorted(-atom_counts, -0.75)
+        atom_indices, last_atom_idx = find_close_stable_atoms(
+            central_atoms_selection=self.MAPPED_ATOMS_SELECTION,
+            universe=self.dataset.universe,
+            max_n_frames=500,
+            distance_threshold=3.*UNIT.angstrom,
+            stability_threshold=0.75,
+        )
 
         # We need at least three stable atoms to determine the reference atoms.
         if last_atom_idx < 2:
@@ -769,8 +790,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
             )
         elif potential == 'sqm':
             potential_energy_func = SQMMMPotential(
-                full_top_input_file_path=top_input_file_path,
-                ligand_top_input_file_path=os.path.join(SCRIPT_DIR_PATH, 'vacuum', 'lig_p38a_2g', 'MOL.top'),
+                top_input_file_path=top_input_file_path,
                 parallelization_strategy=parallelization_strategy,
             )
         elif potential == 'dft':
@@ -796,7 +816,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
             coordinates_file_path=trajectory_file_paths,
             batch_size=batch_size,
             tfep_logger_dir_path=os.path.join(root_output_dir_path, 'tfep_logs'),
-            dataloader_num_workers=2,
+            dataloader_num_workers=0,
         )
 
         # Train.
