@@ -71,6 +71,9 @@ GMX = 'gmx_mpi_d'
 # Path to this script.
 SCRIPT_DIR_PATH = os.path.dirname(os.path.realpath(__file__))
 
+# Folder containing some cached data.
+CACHE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'cache')
+
 # Contain all MD and TFEP output for an edge.
 EDGE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_{edge}')
 
@@ -110,10 +113,16 @@ def set_worker_default_dtype(worker):
 
 def set_global_srun_options(queue):
     """Assign a node index to each parallel process running MiMiC and shared srun options."""
-    node_idx = queue.get()
-    SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = node_idx
+    process_idx = queue.get()
+    SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = process_idx
     SRunLauncher.GLOBAL_SRUN_OPTIONS['cpu_bind'] = 'threads'
     SRunLauncher.GLOBAL_SRUN_OPTIONS['distribution'] = 'block:block:fcyclic'
+
+    # Assign the process to its own CPUs.
+    pid = os.getpid()
+    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK'))
+    mask = [cpu_idx + n_cpus_per_task*process_idx for cpu_idx in range(n_cpus_per_task)]
+    os.sched_setaffinity(pid, mask)
 
 
 @contextlib.contextmanager
@@ -124,17 +133,17 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
     else:
         # We use a Queue to associate each Pool process to a node.
         mp_context = torch.multiprocessing.get_context('forkserver')
-        node_indices = mp_context.Queue()
-        for node_idx in range(n_nodes):
-            node_indices.put(node_idx)
+        process_indices = mp_context.Queue()
+        for process_idx in range(n_nodes):
+            process_indices.put(process_idx)
 
         # Create a pool of parallel processes that will launch several instances of MiMiC.
-        with mp_context.Pool(batch_size, initializer=set_global_srun_options, initargs=(node_indices,)) as pool:
+        with mp_context.Pool(batch_size, initializer=set_global_srun_options, initargs=(process_indices,)) as pool:
             yield ProcessPoolStrategy(pool)
 
 
 # =============================================================================
-# SETUP POTENTIALS
+# POTENTIALS
 # =============================================================================
 
 class MockPotential(PotentialBase):
@@ -453,61 +462,26 @@ def create_gmx_to_cpmd_atom_indices_map(
 # TFEP MAP
 # =============================================================================
 
-def find_close_stable_atoms(
-        central_atoms_selection: str,
-        universe: MDAnalysis.Universe,
-        max_n_frames: Optional[int],
-        distance_threshold: pint.Quantity = 3. * UNIT.angstrom,
-        stability_threshold: float = 0.75,
-) -> torch.Tensor:
-    """Return the indices of the atoms that are stably close to other atoms.
+def fix_universe_elements(universe):
+    """Fix the element names of the atoms in the universe."""
+    special_types = {
+        'DUM_f': 'F',
+        'DUM_ha': 'H',
+        'DUM_hn': 'H',
+        'amber99_338': 'Na',
+        'amber99_333': 'Cl',
+    }
 
-    These are selected as the atoms that are within distance_threshold Angstrom
-    from any of the central atoms for at least stability_threshold% of the
-    trajectory.
-
-    Parameters
-    ----------
-    central_atoms_selection : str
-        The MDAnalysis selection string for the central atoms.
-    universe : MDAnalysis.Universe
-        The MDAnalysis Universe object holding the trajectory.
-    max_n_frames : int or None
-        Maximum number of frames to read from the trajectory to determine the
-        stability of the atoms.
-    distance_threshold : pint.Quantity, optional
-        The distance threshold to be considered neighbor atoms.
-    stability_threshold : float, optional
-        A number between 0.0 and 1.0 representing the percentage of the frames
-        in which the atom should be close to any mapped atom to be included in
-        the conditioning atoms.
-
-    """
-    distance_threshold_angstrom = distance_threshold.to(UNIT.angstrom).magnitude
-
-    # Select atoms that are close (within 3 Angstrom) to the mapped atoms.
-    central_atoms_group = universe.select_atoms(central_atoms_selection)
-    neighbor_atom_group = universe.select_atoms(
-        f'around {distance_threshold_angstrom} group central',
-        updating=True, central=central_atoms_group,
-    )
-
-    # We select up to ~500 frames to speed this up.
-    step = max(1, int(len(universe.trajectory) / max_n_frames))
-
-    # Count occurrences in which the atoms where close.
-    n_frames = 0
-    atom_counts = collections.Counter()
-    for ts in universe.trajectory[::step]:
-        atom_counts.update(neighbor_atom_group.ix)
-        n_frames += 1
-
-    # Select the ones staying closed to the mapped for at least 75% of the time.
-    atom_indices, atom_counts = zip(*atom_counts.most_common())
-    atom_counts = np.array(atom_counts) / n_frames
-    last_atom_idx = np.searchsorted(-atom_counts, -stability_threshold)
-
-    return atom_indices, last_atom_idx
+    # Infer atom elements from types.
+    atom_elements = []
+    for atom in universe.atoms:
+        try:
+            element = special_types[atom.type]
+        except KeyError:
+            element = atom.type[0].upper()
+        atom_elements.append(element)
+    universe.del_TopologyAttr('element')
+    universe.add_TopologyAttr('element', atom_elements)
 
 
 class TFEPMap(MixedMAFMap):
@@ -549,6 +523,7 @@ class TFEPMap(MixedMAFMap):
             the disk.
 
         """
+        # Configure multiple dataloaders.
         if dataloader_num_workers > 0:
             dataloader_kwargs = dict(
                 num_workers=dataloader_num_workers,
@@ -559,6 +534,10 @@ class TFEPMap(MixedMAFMap):
         else:
             dataloader_kwargs = None
 
+        # Read in conditioning, origin, axes, and water atom indices.
+        cached_atom_indices = np.load(os.path.join(CACHE_DIR_PATH, 'atom_indices.npz'))
+
+        # Init.
         super().__init__(
             potential_energy_func=potential_energy_func,
             topology_file_path=topology_file_path,
@@ -566,14 +545,20 @@ class TFEPMap(MixedMAFMap):
             temperature=TEMPERATURE,
             batch_size=batch_size,
             mapped_atoms=self.MAPPED_ATOMS_SELECTION,
-            conditioning_atoms=None,  # Determined automatically in determine_atom_indices.
-            origin_atom=None,  # Determined automatically in determine_atom_indices.
-            axes_atoms=None,  # Determined automatically in determine_atom_indices.
+            conditioning_atoms=cached_atom_indices['conditioning_atom_indices'],
+            origin_atom=cached_atom_indices['origin_atom_idx'],
+            axes_atoms=cached_atom_indices['axes_atom_indices'],
             tfep_logger_dir_path=tfep_logger_dir_path,
             dataloader_kwargs=dataloader_kwargs,
             # auto_reference_frame=False,  # default
             n_maf_layers=6,
         )
+
+        # Store water atom indices to exchange.
+        self.register_buffer('ref_water_dof_indices', atom_to_flattened_indices(
+            torch.as_tensor(cached_atom_indices['ref_water_atom_indices'])))
+        self.register_buffer('water_dof_indices', atom_to_flattened_indices(
+            torch.as_tensor(cached_atom_indices['water_atom_indices'])))
 
     def setup(self, *args, **kwargs):
         super().setup(*args, **kwargs)
@@ -606,26 +591,7 @@ class TFEPMap(MixedMAFMap):
 
     def create_universe(self):
         universe = super().create_universe()
-
-        special_types = {
-            'DUM_f': 'F',
-            'DUM_ha': 'H',
-            'DUM_hn': 'H',
-            'amber99_338': 'Na',
-            'amber99_333': 'Cl',
-        }
-
-        # Infer atom elements from types.
-        atom_elements = []
-        for atom in universe.atoms:
-            try:
-                element = special_types[atom.type]
-            except KeyError:
-                element = atom.type[0].upper()
-            atom_elements.append(element)
-        universe.del_TopologyAttr('element')
-        universe.add_TopologyAttr('element', atom_elements)
-
+        fix_universe_elements(universe)
         return universe
 
     def create_dataset(self):
@@ -654,45 +620,82 @@ class TFEPMap(MixedMAFMap):
         logger.info('Found a total of ' + str(len(dataset)) + ' samples')
         return dataset
 
-    def determine_atom_indices(self):
-        """Extends base class to automatically determine conditioning and reference atoms
+    def training_step(self, batch, batch_idx):
+        """Lightning method.
 
-        The conditioning atoms are selected as the protein atoms within 3 Angstrom
-        of any mapped atom for at least 75% of the trajectory.
-
-        Similarly, the origin, axis, and plane atoms are selected as the three
-        conditioning atoms that remain within 3 Angstrom from any mapped atom
-        for the longest time (the origin atom the most stable and the plane atom
-        the least among the three).
+        Execute a training step.
 
         """
-        # Select atoms that are close (within 3 Angstrom) to the mapped atoms.
-        atom_indices, last_atom_idx = find_close_stable_atoms(
-            central_atoms_selection=self.MAPPED_ATOMS_SELECTION,
-            universe=self.dataset.universe,
-            max_n_frames=500,
-            distance_threshold=3.*UNIT.angstrom,
-            stability_threshold=0.75,
+        # Forward.
+        x = self._exchange_waters(batch['positions'], batch['trajectory_sample_index'])
+        result = self._flow(x)
+
+        # Continuous flows also return a regularization term.
+        try:
+            y, log_det_J = result
+            reg = None
+        except ValueError:
+            y, log_det_J, reg = result
+
+        # Exchange back the water atoms before computing the potential.
+        y = self._exchange_waters(y, batch['trajectory_sample_index'])
+
+        # Compute potentials and loss.
+        try:
+            potential_y = self._potential_energy_func(y, batch['dimensions'])
+        except KeyError:
+            # There are no box vectors.
+            potential_y = self._potential_energy_func(y)
+
+        # Convert potentials to units of kT.
+        potential_y = potential_y / self._kT
+
+        # Convert bias to units of kT.
+        try:
+            log_weights = batch['log_weights']
+        except KeyError:  # Unbiased simulation.
+            try:
+                log_weights = batch['bias'] / self._kT
+            except KeyError:
+                log_weights = None
+
+        # Compute loss.
+        loss = self._loss_func(target_potentials=potential_y, log_det_J=log_det_J, log_weights=log_weights)
+
+        # Add regularization for continuous flows.
+        if reg is not None:
+            loss = loss + reg.mean()
+
+        # Log potentials.
+        self._tfep_logger.save_train_tensors(
+            tensors={
+                'dataset_sample_index': batch['dataset_sample_index'],
+                'trajectory_sample_index': batch['trajectory_sample_index'],
+                'potential': potential_y,
+                'log_det_J': log_det_J,
+            },
+            epoch_idx=self.trainer.current_epoch,
+            batch_idx=batch_idx,
         )
 
-        # We need at least three stable atoms to determine the reference atoms.
-        if last_atom_idx < 2:
-            raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
+        # Log loss.
+        self._tfep_logger.save_train_metrics(
+            tensors={'loss': loss},
+            epoch_idx=self.trainer.current_epoch,
+            batch_idx=batch_idx,
+        )
 
-        # super().determine_atom_indices will read conditioning and reference atoms from self.hparams.
-        self.hparams.conditioning_atoms = sorted(atom_indices[:last_atom_idx])
+        return loss
 
-        # Select the three most stable atoms as reference atoms.
-        self.hparams.origin_atom = atom_indices[0]
-        self.hparams.axes_atoms = atom_indices[1:3]
+    def _exchange_waters(self, x, trajectory_sample_indices):
+        # Shape (batch_size, n_water_atoms).
+        batch_water_dof_indices = self.water_dof_indices[trajectory_sample_indices]
 
-        # Log the selected conditioning atom indices.
-        logger.info('Selected conditioning atoms: {}'.format(self.hparams.conditioning_atoms))
-        logger.info('Selected origin atom: {}'.format(self.hparams.origin_atom))
-        logger.info('Selected axes atoms: {}'.format(self.hparams.axes_atoms))
+        # Swap atoms.
+        x_exchanged = torch.scatter(x, dim=1, index=batch_water_dof_indices, src=x[:, self.ref_water_dof_indices])
+        x_exchanged[:, self.ref_water_dof_indices] = torch.gather(x, dim=1, index=batch_water_dof_indices)
 
-        # Resolve all atom indices.
-        super().determine_atom_indices()
+        return x_exchanged
 
 
 # =============================================================================
@@ -835,6 +838,7 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
             max_epochs=max_epochs,
             max_steps=max_steps,
             log_every_n_steps=1,  # Log at every training step.
+            gradient_clip_val=1,  # Clip gradients.
             profiler=profiler,
             default_root_dir=root_output_dir_path,  # Where to save logs (if different from ModelCheckpoint).
         )
@@ -843,6 +847,159 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
     # Remove working dir path.
     if cleanup_mimic_working_dir:
         shutil.rmtree(root_mimic_working_dir_path)
+
+
+def run_preprocess(edge, state, phase, max_n_samples=5000):
+    """Find matched waters and conditioning atoms."""
+    import statistics
+
+    import MDAnalysis.analysis.distances
+    import scipy.optimize
+
+    # Kwargs dictionary to be passed to format() to determine various file/directory paths.
+    format_kwargs = dict(edge=edge, state=state, phase=phase)
+
+    # Find all repeats and order them by repeat index.
+    repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
+    repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
+
+    # We aggregate the trajectories of all repeats.
+    trajectory_file_paths = []
+    for repeat_dir_path in repeat_dir_paths:
+        trajectory_file_paths.append(os.path.join(repeat_dir_path, 'traj.trr'))
+
+    # Create the universe.
+    universe = MDAnalysis.Universe(
+        os.path.join(SIMULATION_DIR_PATH.format(**format_kwargs), 'eq.tpr'),
+        *trajectory_file_paths
+    )
+    fix_universe_elements(universe)
+
+    # Get a distribution of number of waters around ligand.
+    max_n_samples = min(len(universe.trajectory), max_n_samples)
+    step = int(np.ceil(len(universe.trajectory) / max_n_samples))
+    neighbor_waters_counter = collections.Counter()  # Count number of frames for a given number of neighbor waters.
+    frame_indices = {}  # Map from number of neighbor waters to frame index.
+
+    # Setup for counting heavy atoms
+    n_frames = 0
+    protein_atom_counter = collections.Counter()
+
+    print('Number of water histogram:')
+    for frame_idx, _ in enumerate(universe.trajectory[::step]):
+        n_frames += 1
+
+        # Waters. Collect only water oxygens.
+        water_neighbor_4A_atom_group = universe.select_atoms('name OW and around 4 resname MOL')
+        n_waters = len(water_neighbor_4A_atom_group)
+        neighbor_waters_counter[n_waters] += 1
+        try:
+            frame_indices[n_waters].append(frame_idx*step)
+        except KeyError:
+            frame_indices[n_waters] = [frame_idx*step]
+        print('\r', neighbor_waters_counter, end='')
+
+        # Protein. Collect only heavy atoms from protein.
+        heavy_neighbor_4A_atom_group = universe.select_atoms('(around 4 resname MOL) and not (name H* or resname SOL)')
+        protein_atom_counter.update(heavy_neighbor_4A_atom_group.ix)
+    print()
+
+    # Select heavy atoms close to ligand for 50% of time.
+    atom_indices, atom_counts = zip(*protein_atom_counter.most_common())
+    atom_counts = np.array(atom_counts) / n_frames
+    stability_threshold = 0.50
+    last_atom_idx = np.searchsorted(-atom_counts, -stability_threshold)
+
+    # We need at least three stable atoms to determine the origin and axes atoms.
+    if last_atom_idx < 2:
+        raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
+
+    # Select the three most stable atoms as reference atoms.
+    origin_atom_idx = atom_indices[0]
+    axes_atom_indices = atom_indices[1:3]
+
+    # Select conditioning atoms.
+    conditioning_atom_indices = sorted(atom_indices[:last_atom_idx])
+
+    # Log the selected conditioning atom indices.
+    logger.info(f'Selected protein conditioning atoms: {conditioning_atom_indices}')
+    logger.info(f'Selected origin atom: {origin_atom_idx}')
+    logger.info(f'Selected axes atoms: {axes_atom_indices}')
+
+    # Print water statistics.
+    logger.info(f'Mean number of waters: {statistics.mean(neighbor_waters_counter)}')
+    logger.info(f'Median number of waters: {statistics.median(neighbor_waters_counter)}')
+    logger.info(f'Standard deviation: {statistics.stdev(neighbor_waters_counter)}')
+
+    # Select as reference frame a random structure with the number of waters we want.
+    # We take the first frame with the most common number of waters.
+    ref_n_waters = neighbor_waters_counter.most_common()[0][0]
+    ref_frame_idx = frame_indices[ref_n_waters][0]
+    logger.info(f'Selected number of waters: {ref_n_waters}')
+    logger.info(f'Reference frame idx: {ref_frame_idx}')
+
+    # Create a copy of the universe and set it to the reference frame.
+    ref_universe = universe.copy()
+    ref_universe.trajectory[ref_frame_idx]
+
+    # Save the positions of the oxygen atoms in the reference frame.
+    ref_oxygen_atom_group = ref_universe.select_atoms('name OW and around 4 resname MOL')
+    ref_oxygen_positions = ref_oxygen_atom_group.positions
+    logger.info(f'Reference frame water oxygen indices: {ref_oxygen_atom_group.ix}')
+
+    # Hold the corresponding atom indices for all frames.
+    oxygen_atom_indices = []
+    for frame_idx, ts in enumerate(universe.trajectory):
+        print(f'\rSolving water assignment problem for frame {frame_idx+1}/{len(universe.trajectory)}', end='')
+
+        # We have already determined the indices for the reference frame.
+        if frame_idx == ref_frame_idx:
+            oxygen_atom_indices.append(ref_oxygen_atom_group.ix)
+            continue
+
+        # Align the frame to the reference structure. This modifies the
+        # positions of universe in place.
+        MDAnalysis.analysis.align.alignto(
+            universe, ref_universe,
+            select='(name C or name C1 or name C2 or name C3 or name C4 or name C5 or name C6 or name C7) and resname MOL'
+        )
+
+        # Select the water oxygen atoms around the ligand we take a larger buffer
+        # than what we used to select the reference so that there are at least as
+        # many oxygens as in the reference.
+        oxygen_atom_group = universe.select_atoms('name OW and around 6 resname MOL')
+        assert len(oxygen_atom_group) >= ref_n_waters
+
+        # Match the oxygens against the reference ones.
+        if frame_idx != ref_frame_idx:
+            oxygen_distance_matrix = MDAnalysis.analysis.distances.distance_array(
+                ref_oxygen_positions, oxygen_atom_group.positions)
+            row_ind, col_ind = scipy.optimize.linear_sum_assignment(oxygen_distance_matrix)
+
+        # Check that each atom is uniquely assigned.
+        assert len(np.unique(row_ind)) == len(row_ind)
+        assert len(np.unique(col_ind)) == len(col_ind)
+
+        # Convert the matrix indices to atom indices.
+        oxygen_atom_indices.append(oxygen_atom_group.ix[col_ind])
+    oxygen_atom_indices = np.array(oxygen_atom_indices)
+    print()
+
+    # TODO: Match the hydrogens for each water molecule.
+
+    # As conditioning atoms we take both stable protein and surrounding water atoms.
+    conditioning_atom_indices = sorted(conditioning_atom_indices + ref_oxygen_atom_group.ix.tolist())
+
+    # Save everything.
+    os.makedirs(CACHE_DIR_PATH, exist_ok=True)
+    np.savez(
+        os.path.join(CACHE_DIR_PATH, 'atom_indices.npz'),
+        conditioning_atom_indices=np.array(conditioning_atom_indices),
+        ref_water_atom_indices=ref_oxygen_atom_group.ix,
+        origin_atom_idx=np.array(origin_atom_idx),
+        axes_atom_indices=np.array(axes_atom_indices),
+        water_atom_indices=oxygen_atom_indices,
+    )
 
 
 def run_estimate(edge, state, phase):
@@ -988,10 +1145,12 @@ if __name__ == '__main__':
 
     # Sub commands.
     subparsers = parser.add_subparsers(required=True, dest='subprogram')
+    parser_preprocess = subparsers.add_parser('preprocess', parents=[parent_parser],
+                                              help='preprocess the trajectory before training.')
     parser_train = subparsers.add_parser('train', parents=[parent_parser],
                                          help='train the NN and evaluate the target potentials')
     parser_estimate = subparsers.add_parser('estimate', parents=[parent_parser],
-                                         help='estimate the free energy from the "train" results.')
+                                            help='estimate the free energy from the "train" results.')
 
     # train-only arguments.
     parser_train.add_argument('--potential', type=str, dest='potential',
@@ -1013,7 +1172,9 @@ if __name__ == '__main__':
     # Execute subprogram.
     subprogram = args.subprogram
     del args.subprogram
-    if subprogram == 'train':
+    if subprogram == 'preprocess':
+        run_preprocess(**vars(args))
+    elif subprogram == 'train':
         run_train(**vars(args))
     else:
         run_estimate(**vars(args))
