@@ -34,7 +34,6 @@ import json
 import os
 import shutil
 import subprocess
-from typing import Optional
 
 import lightning
 import logging
@@ -120,7 +119,7 @@ def set_global_srun_options(queue):
 
     # Assign the process to its own CPUs.
     pid = os.getpid()
-    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK'))
+    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK', 1))
     mask = [cpu_idx + n_cpus_per_task*process_idx for cpu_idx in range(n_cpus_per_task)]
     os.sched_setaffinity(pid, mask)
 
@@ -140,6 +139,118 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
         # Create a pool of parallel processes that will launch several instances of MiMiC.
         with mp_context.Pool(batch_size, initializer=set_global_srun_options, initargs=(process_indices,)) as pool:
             yield ProcessPoolStrategy(pool)
+
+
+# =============================================================================
+# I/O UTILS
+# =============================================================================
+
+def read_reference_potentials(edge, state, phase):
+    """Read and return the reference potentials from disk."""
+    ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
+    # TODO: DOUBLE CHECK THIS. IT MIGHT BE DIFFERENT FOR PROTEIN AND WATER.
+    gmx_energy_potential_idx = 11  # Index selecting "Potential" with gmx energy.
+
+    # Kwargs dictionary to be passed to format() to determine various file/directory paths.
+    format_kwargs = dict(edge=edge, state=state, phase=phase)
+
+    # Find all repeats and order them by repeat index.
+    repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
+    repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
+
+    # Read the reference potentials from the GROMACS output files.
+    ref_potentials = []
+    for repeat_dir_path in repeat_dir_paths:
+        ref_potentials_file_path = os.path.join(repeat_dir_path, 'ener.xvg')
+
+        # GROMACS outputs the energies in .edr format. Convert them to xvg if
+        # we didn't do it in a previous analysis.
+        if not os.path.isfile(ref_potentials_file_path):
+            edr_file_path = os.path.join(repeat_dir_path, 'ener.edr')
+
+            # echo 11 | gmx energy -f ener.edr -o ener.xvg
+            echo_cmd = ["echo", str(gmx_energy_potential_idx)]
+            gmx_energy_cmd = ['gmx', 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
+            with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
+                with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
+                    p2.communicate()
+
+        # Read all the reference potentials from the XVG.
+        with open(ref_potentials_file_path, 'r') as f:
+            repeat_ref_potentials = np.loadtxt(f, usecols=ref_energy_col_idx, comments=['#', '@'])
+        ref_potentials.append(torch.from_numpy(repeat_ref_potentials))
+
+    # Transform into a single array.
+    ref_potentials = torch.cat(ref_potentials)
+
+    return ref_potentials
+
+
+# =============================================================================
+# WATER MATCHING
+# =============================================================================
+
+def match_waters(
+        repeat_dir_path,
+        ref_universe,
+        ref_frame_idx,
+        ref_oxygen_atom_indices,
+        ref_oxygen_positions,
+        ref_n_waters,
+        edge,
+        state,
+        phase
+):
+    import MDAnalysis.analysis.distances
+    import scipy.optimize
+
+    # Make sure the reference universe is set to the reference frame.
+    # This is important for alignto to work correctly.
+    ref_universe[ref_frame_idx]
+
+    # Load the frames that must be matched against the reference.
+    universe = MDAnalysis.Universe(
+        os.path.join(SIMULATION_DIR_PATH.format(edge=edge, state=state, phase=phase), 'eq.tpr'),
+        os.path.join(repeat_dir_path, 'traj.trr')
+    )
+
+    oxygen_atom_indices = []
+    for frame_idx, ts in enumerate(universe.trajectory[0:10]):
+        print(f'\rSolving water assignment problem for frame {frame_idx+1}/{len(universe.trajectory)}', end='')
+
+        # If this is the reference frame, we already know the atom indices.
+        if frame_idx == ref_frame_idx:
+            oxygen_atom_indices.append(ref_oxygen_atom_indices)
+            continue
+
+        # Align the current frame to the reference structure. This modifies the
+        # positions of universe in place.
+        MDAnalysis.analysis.align.alignto(
+            universe, ref_universe,
+            select='(name C or name C1 or name C2 or name C3 or name C4 or name C5 or name C6 or name C7) and resname MOL'
+        )
+
+        # Select the water oxygen atoms around the ligand. We take a larger buffer
+        # than what we used to select the reference so that there are at least as
+        # many oxygens as in the reference.
+        oxygen_atom_group = universe.select_atoms('name OW and around 6 resname MOL')
+        assert len(oxygen_atom_group) >= ref_n_waters
+
+        # Match the active oxygens against the reference ones.
+        if frame_idx != ref_frame_idx:
+            oxygen_distance_matrix = MDAnalysis.analysis.distances.distance_array(
+                ref_oxygen_positions, oxygen_atom_group.positions)
+            row_ind, col_ind = scipy.optimize.linear_sum_assignment(oxygen_distance_matrix)
+
+        # Check that each atom is uniquely assigned.
+        assert len(np.unique(row_ind)) == len(row_ind)
+        assert len(np.unique(col_ind)) == len(col_ind)
+
+        # Convert the matrix indices to atom indices
+        oxygen_atom_indices.append(oxygen_atom_group.ix[col_ind])
+
+    oxygen_atom_indices = np.array(oxygen_atom_indices)
+    return oxygen_atom_indices
 
 
 # =============================================================================
@@ -626,8 +737,17 @@ class TFEPMap(MixedMAFMap):
         Execute a training step.
 
         """
+        x = batch['positions']
+
+        # Shape (batch_size, n_water_atoms).
+        batch_water_dof_indices = self.water_dof_indices[batch['trajectory_sample_index']]
+        # Save waters that are in DOF indices mapped by the flow.
+        ref_waters_positions = x[:, self.ref_water_dof_indices]
+        # Put the neighbor waters in the DOF indices mapped by the flow.
+        x_copy = x.clone()
+        x_copy[:, self.ref_water_dof_indices] = torch.gather(x_copy, dim=1, index=batch_water_dof_indices)
+
         # Forward.
-        x = self._exchange_waters(batch['positions'], batch['trajectory_sample_index'])
         result = self._flow(x)
 
         # Continuous flows also return a regularization term.
@@ -637,8 +757,10 @@ class TFEPMap(MixedMAFMap):
         except ValueError:
             y, log_det_J, reg = result
 
-        # Exchange back the water atoms before computing the potential.
-        y = self._exchange_waters(y, batch['trajectory_sample_index'])
+        # Put back the mapped waters to their DOF indices.
+        y = torch.scatter(x_copy, dim=1, index=batch_water_dof_indices, src=x_copy[:, self.ref_water_dof_indices])
+        # Restore the original positions of the mapped DOF indices.
+        y[:, self.ref_water_dof_indices] = ref_waters_positions
 
         # Compute potentials and loss.
         try:
@@ -679,23 +801,21 @@ class TFEPMap(MixedMAFMap):
         )
 
         # Log loss.
-        self._tfep_logger.save_train_metrics(
-            tensors={'loss': loss},
-            epoch_idx=self.trainer.current_epoch,
-            batch_idx=batch_idx,
-        )
+        self.log('loss', loss)
 
         return loss
 
-    def _exchange_waters(self, x, trajectory_sample_indices):
-        # Shape (batch_size, n_water_atoms).
-        batch_water_dof_indices = self.water_dof_indices[trajectory_sample_indices]
-
-        # Swap atoms.
-        x_exchanged = torch.scatter(x, dim=1, index=batch_water_dof_indices, src=x[:, self.ref_water_dof_indices])
-        x_exchanged[:, self.ref_water_dof_indices] = torch.gather(x, dim=1, index=batch_water_dof_indices)
-
-        return x_exchanged
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(self._flow.parameters(), lr=0.001)
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.9955)
+        return {
+            'optimizer': optimizer,
+            'lr_scheduler': {
+                'scheduler': scheduler,
+                'interval': 'step',
+                'frequency': 1,
+            }
+        }
 
 
 # =============================================================================
@@ -819,7 +939,7 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
             coordinates_file_path=trajectory_file_paths,
             batch_size=batch_size,
             tfep_logger_dir_path=os.path.join(root_output_dir_path, 'tfep_logs'),
-            dataloader_num_workers=0,
+            dataloader_num_workers=1,
         )
 
         # Train.
@@ -838,7 +958,7 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
             max_epochs=max_epochs,
             max_steps=max_steps,
             log_every_n_steps=1,  # Log at every training step.
-            gradient_clip_val=1,  # Clip gradients.
+            gradient_clip_val=5000,  # Clip gradients.
             profiler=profiler,
             default_root_dir=root_output_dir_path,  # Where to save logs (if different from ModelCheckpoint).
         )
@@ -851,10 +971,8 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
 
 def run_preprocess(edge, state, phase, max_n_samples=5000):
     """Find matched waters and conditioning atoms."""
+    import functools
     import statistics
-
-    import MDAnalysis.analysis.distances
-    import scipy.optimize
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(edge=edge, state=state, phase=phase)
@@ -862,6 +980,7 @@ def run_preprocess(edge, state, phase, max_n_samples=5000):
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
     repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
+    n_repeats = len(repeat_dir_paths)
 
     # We aggregate the trajectories of all repeats.
     trajectory_file_paths = []
@@ -918,6 +1037,8 @@ def run_preprocess(edge, state, phase, max_n_samples=5000):
     origin_atom_idx = atom_indices[0]
     axes_atom_indices = atom_indices[1:3]
 
+    # TODO: ADD CHECK THAT ORIGIN AND AXES ATOMS ARE NOT COLLINEAR
+
     # Select conditioning atoms.
     conditioning_atom_indices = sorted(atom_indices[:last_atom_idx])
 
@@ -947,43 +1068,27 @@ def run_preprocess(edge, state, phase, max_n_samples=5000):
     ref_oxygen_positions = ref_oxygen_atom_group.positions
     logger.info(f'Reference frame water oxygen indices: {ref_oxygen_atom_group.ix}')
 
-    # Hold the corresponding atom indices for all frames.
-    oxygen_atom_indices = []
-    for frame_idx, ts in enumerate(universe.trajectory):
-        print(f'\rSolving water assignment problem for frame {frame_idx+1}/{len(universe.trajectory)}', end='')
+    # Pass to match_waters all constant arguments.
+    task = functools.partial(
+        match_waters,
+        ref_universe=ref_universe,
+        ref_frame_idx=ref_frame_idx,
+        ref_oxygen_atom_indices=ref_oxygen_atom_group.ix,
+        ref_oxygen_positions=ref_oxygen_positions,
+        ref_n_waters=ref_n_waters,
+        edge=edge,
+        state=state,
+        phase=phase,
+    )
 
-        # We have already determined the indices for the reference frame.
-        if frame_idx == ref_frame_idx:
-            oxygen_atom_indices.append(ref_oxygen_atom_group.ix)
-            continue
-
-        # Align the frame to the reference structure. This modifies the
-        # positions of universe in place.
-        MDAnalysis.analysis.align.alignto(
-            universe, ref_universe,
-            select='(name C or name C1 or name C2 or name C3 or name C4 or name C5 or name C6 or name C7) and resname MOL'
-        )
-
-        # Select the water oxygen atoms around the ligand we take a larger buffer
-        # than what we used to select the reference so that there are at least as
-        # many oxygens as in the reference.
-        oxygen_atom_group = universe.select_atoms('name OW and around 6 resname MOL')
-        assert len(oxygen_atom_group) >= ref_n_waters
-
-        # Match the oxygens against the reference ones.
-        if frame_idx != ref_frame_idx:
-            oxygen_distance_matrix = MDAnalysis.analysis.distances.distance_array(
-                ref_oxygen_positions, oxygen_atom_group.positions)
-            row_ind, col_ind = scipy.optimize.linear_sum_assignment(oxygen_distance_matrix)
-
-        # Check that each atom is uniquely assigned.
-        assert len(np.unique(row_ind)) == len(row_ind)
-        assert len(np.unique(col_ind)) == len(col_ind)
-
-        # Convert the matrix indices to atom indices.
-        oxygen_atom_indices.append(oxygen_atom_group.ix[col_ind])
-    oxygen_atom_indices = np.array(oxygen_atom_indices)
-    print()
+    # Process repeats in parallel.
+    mp_context = torch.multiprocessing.get_context('forkserver')
+    process_indices = mp_context.Queue()
+    for process_idx in range(n_repeats):
+        process_indices.put(process_idx)
+    with mp_context.Pool(n_repeats, initializer=set_global_srun_options, initargs=(process_indices,)) as pool:
+        oxygen_atom_indices = pool.map(task, repeat_dir_paths)
+        oxygen_atom_indices = np.concatenate(oxygen_atom_indices)
 
     # TODO: Match the hydrogens for each water molecule.
 
@@ -1004,10 +1109,6 @@ def run_preprocess(edge, state, phase, max_n_samples=5000):
 
 def run_estimate(edge, state, phase):
     """Compute the free energy."""
-    ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
-    # TODO: DOUBLE CHECK THIS. IT MIGHT BE DIFFERENT FOR PROTEIN AND WATER.
-    gmx_energy_potential_idx = 10  # Index selecting "Potential" with gmx energy.
-
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(edge=edge, state=state, phase=phase)
 
@@ -1016,34 +1117,8 @@ def run_estimate(edge, state, phase):
     tfep_cache = tfep.io.TFEPLogger(tfep_cache_dir_path)
     data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
-    # Find all repeats and order them by repeat index.
-    repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
-    repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
-
     # Read the reference potentials from the GROMACS output files.
-    ref_potentials = []
-    for repeat_dir_path in repeat_dir_paths:
-        ref_potentials_file_path = os.path.join(repeat_dir_path, 'ener.xvg')
-
-        # GROMACS outputs the energies in .edr format. Convert them to xvg if
-        # we didn't do it in a previous analysis.
-        if not os.path.isfile(ref_potentials_file_path):
-            edr_file_path = os.path.join(repeat_dir_path, 'ener.edr')
-
-            # echo 10 | gmx_mpi_d energy -f ener.edr -o ener.xvg
-            echo_cmd = ["echo", str(gmx_energy_potential_idx)]
-            gmx_energy_cmd = ['gmx_mpi_d', 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
-            with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
-                with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
-                    p2.communicate()
-
-        # Read all the reference potentials from the XVG.
-        with open(ref_potentials_file_path, 'r') as f:
-            repeat_ref_potentials = np.loadtxt(f, usecols=ref_energy_col_idx, comments=['#', '@'])
-        ref_potentials.append(torch.from_numpy(repeat_ref_potentials))
-
-    # Transform into a single array.
-    ref_potentials = torch.cat(ref_potentials)
+    ref_potentials = read_reference_potentials(edge, state, phase)
 
     # Filter out the reference potentials that have not been computed.
     ref_potentials = ref_potentials[data['trajectory_sample_index']]
