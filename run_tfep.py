@@ -737,18 +737,17 @@ class TFEPMap(MixedMAFMap):
         Execute a training step.
 
         """
+        # Shape (batch_size, 3*n_atoms).
         x = batch['positions']
-
         # Shape (batch_size, n_water_atoms).
         batch_water_dof_indices = self.water_dof_indices[batch['trajectory_sample_index']]
-        # Save waters that are in DOF indices mapped by the flow.
-        ref_waters_positions = x[:, self.ref_water_dof_indices]
+
         # Put the neighbor waters in the DOF indices mapped by the flow.
         x_copy = x.clone()
-        x_copy[:, self.ref_water_dof_indices] = torch.gather(x_copy, dim=1, index=batch_water_dof_indices)
+        x_copy[:, self.ref_water_dof_indices] = torch.gather(x, dim=1, index=batch_water_dof_indices)
 
         # Forward.
-        result = self._flow(x)
+        result = self._flow(x_copy)
 
         # Continuous flows also return a regularization term.
         try:
@@ -758,9 +757,9 @@ class TFEPMap(MixedMAFMap):
             y, log_det_J, reg = result
 
         # Put back the mapped waters to their DOF indices.
-        y = torch.scatter(x_copy, dim=1, index=batch_water_dof_indices, src=x_copy[:, self.ref_water_dof_indices])
+        y = torch.scatter(y, dim=1, index=batch_water_dof_indices, src=y[:, self.ref_water_dof_indices])
         # Restore the original positions of the mapped DOF indices.
-        y[:, self.ref_water_dof_indices] = ref_waters_positions
+        y[:, self.ref_water_dof_indices] = x[:, self.ref_water_dof_indices]
 
         # Compute potentials and loss.
         try:
