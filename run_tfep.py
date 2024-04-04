@@ -29,6 +29,7 @@ For computing (after training the free energy correction)
 import collections
 from collections.abc import Sequence
 import contextlib
+import functools
 import glob
 import json
 import os
@@ -957,7 +958,7 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
             max_epochs=max_epochs,
             max_steps=max_steps,
             log_every_n_steps=1,  # Log at every training step.
-            gradient_clip_val=5000,  # Clip gradients.
+            gradient_clip_val=2000,  # Clip gradients.
             profiler=profiler,
             default_root_dir=root_output_dir_path,  # Where to save logs (if different from ModelCheckpoint).
         )
@@ -970,7 +971,6 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
 
 def run_preprocess(edge, state, phase, max_n_samples=5000):
     """Find matched waters and conditioning atoms."""
-    import functools
     import statistics
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
@@ -1135,7 +1135,8 @@ def run_estimate(edge, state, phase):
     work = mapped_potentials - ref_potentials
 
     # Compute the free energy and work statistics with the whole dataset.
-    df = tfep.analysis.fep_estimator(work, kT=kT)
+    fep_estimator = functools.partial(tfep.analysis.fep_estimator, kT=kT)
+    df = fep_estimator(work)
 
     # Compute some statistics.
     potential_err = work - df
@@ -1163,7 +1164,7 @@ def run_estimate(edge, state, phase):
     result['bootstrap_sample_size'] = [10, 20, 50, 100, 200, 500, 1000, len(work)]
     result['df']['bootstrap'] = tfep.analysis.bootstrap(
         data=work,
-        statistic=tfep.analysis.fep_estimator,
+        statistic=fep_estimator,
         n_resamples=5000,
         bootstrap_sample_size=result['bootstrap_sample_size'],
         take_first_only=True,
