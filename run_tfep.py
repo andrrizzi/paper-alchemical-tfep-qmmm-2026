@@ -9,15 +9,15 @@ Run TFEP on the alchemical calculations.
 
 Examples:
 
-    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein
+    python run_tfep.py train --edge p38a_2g_p38a_2f --state A --phase protein --potential dft
 
 For debugging training
 
-    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --debug
+    python run_tfep.py train --edge p38a_2g_p38a_2f --state A --phase protein --potential mock --debug
 
-For computing (after training the free energy correction>
+For computing (after training the free energy correction)
 
-    python run_tfep.py --edge p38a_2g_p38a_2f --state A --phase protein --df
+    python run_tfep.py estimate --edge p38a_2g_p38a_2f --state A --phase protein
 
 """
 
@@ -29,12 +29,12 @@ For computing (after training the free energy correction>
 import collections
 from collections.abc import Sequence
 import contextlib
+import functools
 import glob
 import json
 import os
 import shutil
 import subprocess
-from typing import Optional
 
 import lightning
 import logging
@@ -71,6 +71,9 @@ GMX = 'gmx_mpi_d'
 # Path to this script.
 SCRIPT_DIR_PATH = os.path.dirname(os.path.realpath(__file__))
 
+# Folder containing some cached data.
+CACHE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'cache')
+
 # Contain all MD and TFEP output for an edge.
 EDGE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_{edge}')
 
@@ -88,8 +91,7 @@ MIMIC_MDP_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'mimic')
 MIMIC_INPUT_DIR_PATH = os.path.join(MIMIC_MDP_DIR_PATH, 'p38', 'edge_{edge}', 'state{state}_{phase}')
 
 # Root directory where the TFEP output is saved.
-ROOT_TFEP_OUTPUT_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'tfep', 'state{state}_{phase}')
-ROOT_TFEP_OUTPUT_DIR_PATH_DEBUG = os.path.join(EDGE_DIR_PATH, 'tfep-debug', 'state{state}_{phase}')
+ROOT_TFEP_OUTPUT_DIR_PATH = os.path.join(EDGE_DIR_PATH, '{output_dir_name}', 'state{state}_{phase}')
 
 # Global unit registry.
 UNIT = pint.UnitRegistry()
@@ -110,10 +112,16 @@ def set_worker_default_dtype(worker):
 
 def set_global_srun_options(queue):
     """Assign a node index to each parallel process running MiMiC and shared srun options."""
-    node_idx = queue.get()
-    SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = node_idx
+    process_idx = queue.get()
+    SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = process_idx
     SRunLauncher.GLOBAL_SRUN_OPTIONS['cpu_bind'] = 'threads'
     SRunLauncher.GLOBAL_SRUN_OPTIONS['distribution'] = 'block:block:fcyclic'
+
+    # Assign the process to its own CPUs.
+    pid = os.getpid()
+    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK', 1))
+    mask = [cpu_idx + n_cpus_per_task*process_idx for cpu_idx in range(n_cpus_per_task)]
+    os.sched_setaffinity(pid, mask)
 
 
 @contextlib.contextmanager
@@ -124,17 +132,129 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
     else:
         # We use a Queue to associate each Pool process to a node.
         mp_context = torch.multiprocessing.get_context('forkserver')
-        node_indices = mp_context.Queue()
-        for node_idx in range(n_nodes):
-            node_indices.put(node_idx)
+        process_indices = mp_context.Queue()
+        for process_idx in range(n_nodes):
+            process_indices.put(process_idx)
 
         # Create a pool of parallel processes that will launch several instances of MiMiC.
-        with mp_context.Pool(batch_size, initializer=set_global_srun_options, initargs=(node_indices,)) as pool:
+        with mp_context.Pool(batch_size, initializer=set_global_srun_options, initargs=(process_indices,)) as pool:
             yield ProcessPoolStrategy(pool)
 
 
 # =============================================================================
-# SETUP POTENTIALS
+# I/O UTILS
+# =============================================================================
+
+def read_reference_potentials(edge, state, phase):
+    """Read and return the reference potentials from disk."""
+    ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
+    # TODO: DOUBLE CHECK THIS. IT MIGHT BE DIFFERENT FOR PROTEIN AND WATER.
+    gmx_energy_potential_idx = 11  # Index selecting "Potential" with gmx energy.
+
+    # Kwargs dictionary to be passed to format() to determine various file/directory paths.
+    format_kwargs = dict(edge=edge, state=state, phase=phase)
+
+    # Find all repeats and order them by repeat index.
+    repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
+    repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
+
+    # Read the reference potentials from the GROMACS output files.
+    ref_potentials = []
+    for repeat_dir_path in repeat_dir_paths:
+        ref_potentials_file_path = os.path.join(repeat_dir_path, 'ener.xvg')
+
+        # GROMACS outputs the energies in .edr format. Convert them to xvg if
+        # we didn't do it in a previous analysis.
+        if not os.path.isfile(ref_potentials_file_path):
+            edr_file_path = os.path.join(repeat_dir_path, 'ener.edr')
+
+            # echo 11 | gmx energy -f ener.edr -o ener.xvg
+            echo_cmd = ["echo", str(gmx_energy_potential_idx)]
+            gmx_energy_cmd = ['gmx', 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
+            with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
+                with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
+                    p2.communicate()
+
+        # Read all the reference potentials from the XVG.
+        with open(ref_potentials_file_path, 'r') as f:
+            repeat_ref_potentials = np.loadtxt(f, usecols=ref_energy_col_idx, comments=['#', '@'])
+        ref_potentials.append(torch.from_numpy(repeat_ref_potentials))
+
+    # Transform into a single array.
+    ref_potentials = torch.cat(ref_potentials)
+
+    return ref_potentials
+
+
+# =============================================================================
+# WATER MATCHING
+# =============================================================================
+
+def match_waters(
+        repeat_dir_path,
+        ref_universe,
+        ref_frame_idx,
+        ref_oxygen_atom_indices,
+        ref_oxygen_positions,
+        ref_n_waters,
+        edge,
+        state,
+        phase
+):
+    import MDAnalysis.analysis.distances
+    import scipy.optimize
+
+    # Make sure the reference universe is set to the reference frame.
+    # This is important for alignto to work correctly.
+    ref_universe[ref_frame_idx]
+
+    # Load the frames that must be matched against the reference.
+    universe = MDAnalysis.Universe(
+        os.path.join(SIMULATION_DIR_PATH.format(edge=edge, state=state, phase=phase), 'eq.tpr'),
+        os.path.join(repeat_dir_path, 'traj.trr')
+    )
+
+    oxygen_atom_indices = []
+    for frame_idx, ts in enumerate(universe.trajectory[0:10]):
+        print(f'\rSolving water assignment problem for frame {frame_idx+1}/{len(universe.trajectory)}', end='')
+
+        # If this is the reference frame, we already know the atom indices.
+        if frame_idx == ref_frame_idx:
+            oxygen_atom_indices.append(ref_oxygen_atom_indices)
+            continue
+
+        # Align the current frame to the reference structure. This modifies the
+        # positions of universe in place.
+        MDAnalysis.analysis.align.alignto(
+            universe, ref_universe,
+            select='(name C or name C1 or name C2 or name C3 or name C4 or name C5 or name C6 or name C7) and resname MOL'
+        )
+
+        # Select the water oxygen atoms around the ligand. We take a larger buffer
+        # than what we used to select the reference so that there are at least as
+        # many oxygens as in the reference.
+        oxygen_atom_group = universe.select_atoms('name OW and around 6 resname MOL')
+        assert len(oxygen_atom_group) >= ref_n_waters
+
+        # Match the active oxygens against the reference ones.
+        if frame_idx != ref_frame_idx:
+            oxygen_distance_matrix = MDAnalysis.analysis.distances.distance_array(
+                ref_oxygen_positions, oxygen_atom_group.positions)
+            row_ind, col_ind = scipy.optimize.linear_sum_assignment(oxygen_distance_matrix)
+
+        # Check that each atom is uniquely assigned.
+        assert len(np.unique(row_ind)) == len(row_ind)
+        assert len(np.unique(col_ind)) == len(col_ind)
+
+        # Convert the matrix indices to atom indices
+        oxygen_atom_indices.append(oxygen_atom_group.ix[col_ind])
+
+    oxygen_atom_indices = np.array(oxygen_atom_indices)
+    return oxygen_atom_indices
+
+
+# =============================================================================
+# POTENTIALS
 # =============================================================================
 
 class MockPotential(PotentialBase):
@@ -152,7 +272,7 @@ class SQMMMPotential(PotentialBase):
     DEFAULT_ENERGY_UNIT = 'kJ/mol'
     DEFAULT_POSITIONS_UNIT = 'angstrom'
 
-    def __init__(self, full_top_input_file_path, ligand_top_input_file_path, parallelization_strategy):
+    def __init__(self, top_input_file_path, parallelization_strategy):
         positions_unit = UNIT.angstrom
         energy_unit = UNIT.kJ/UNIT.mole
 
@@ -160,32 +280,27 @@ class SQMMMPotential(PotentialBase):
 
         self.register_buffer('ligand_dof_indices', None)  # Initialized in TFEPMap.setup()
 
-        self.full_mm = OpenMMPotential(
-            openmm_context=full_top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+        self.mm = OpenMMPotential(
+            openmm_context=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
             positions_unit=positions_unit,
             energy_unit=energy_unit,
             precompute_gradient=True,
         )
-        self.ligand_mm = OpenMMPotential(
-            openmm_context=ligand_top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
-            positions_unit=positions_unit,
-            energy_unit=energy_unit,
-            precompute_gradient=True,
-        )
-        self.ligand_qm = TBLitePotential(
+        self.qm = TBLitePotential(
             method='GFN2-xTB',
             numbers=None,  # This is also initialized in TFEPMap.setup()
             positions_unit=positions_unit,
             energy_unit=energy_unit,
             precompute_gradient=True,
             parallelization_strategy=parallelization_strategy,
+            verbosity=0,
+            return_nan_on_failure=True,
         )
 
     def forward(self, batch_positions, batch_cell):
-        energy_full_mm = self.full_mm(batch_positions, batch_cell)
-        energy_ligand_mm = self.ligand_mm(batch_positions[:, self.ligand_dof_indices])
-        energy_ligand_qm = self.ligand_qm(batch_positions[:, self.ligand_dof_indices])
-        return energy_full_mm - energy_ligand_mm + energy_ligand_qm
+        energy_mm = self.mm(batch_positions, batch_cell)
+        energy_qm = self.qm(batch_positions[:, self.ligand_dof_indices])
+        return energy_mm + energy_qm
 
 
 def configure_mimic_potential(
@@ -269,32 +384,30 @@ def configure_mimic_potential(
     return potential_energy_func
 
 
-def configure_openmm_context(top_file_path, universe, mlmm, periodic):
-    """Create the System with the ML/MM potential."""
+def configure_openmm_context(top_file_path, universe, mlmm):
+    """Create the System with the ML/MM potential.
+
+    If ML/MM is True, the ligand is represented using an ML potential. Otherwise,
+    the ligand is removed (since it is assumed to be modeled by QM).
+
+    """
     import openmm
     import openmm.app
     import openmm.unit
 
     from openmmml import MLPotential
 
-    if periodic:
-        box_vectors = universe.trajectory[0].triclinic_dimensions / 10
-        nonbonded_method = openmm.app.PME
-    else:
-        box_vectors = None
-        nonbonded_method = openmm.app.NoCutoff
-
     # Load GROMACS topology file. MDAnalysis gives the box vectors in Angstroms
     # while OpenMM takes nanometers.
     top = openmm.app.GromacsTopFile(
         top_file_path,
-        periodicBoxVectors=box_vectors,
+        periodicBoxVectors=universe.trajectory[0].triclinic_dimensions / 10,
         includeDir=os.path.join(SCRIPT_DIR_PATH, 'topol_shared'),
     )
 
     # Create MM system.
     system = top.createSystem(
-        nonbondedMethod=nonbonded_method,
+        nonbondedMethod=openmm.app.PME,
         nonbondedCutoff=1.1*openmm.unit.nanometer,
         constraints=None,
         rigidWater=False,
@@ -302,19 +415,95 @@ def configure_openmm_context(top_file_path, universe, mlmm, periodic):
         ewaldErrorTolerance=1e-5,
     )
 
-    if mlmm:
-        # Model with ML all non-dummy ligand's atoms.
-        ligand_atoms = universe.select_atoms('resname MOL')
-        ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
+    # OpenMM positions must have whole molecules, but GROMACS cuts bonds across
+    # boundary conditions in the trr files. MDAnalysis has an unwrap() transform
+    # to fix it but it's very slow. Instead we turn on boundary conditions in OpenMM.
+    forces = system.getForces()
+    for force in forces:
+        if force.__class__.__name__ in {'HarmonicBondForce', 'HarmonicAngleForce', 'PeriodicTorsionForce'}:
+            force.setUsesPeriodicBoundaryConditions(True)
+        elif isinstance(force, openmm.NonbondedForce):
+            force.setExceptionsUsePeriodicBoundaryConditions(True)
 
+    # Set treatments of the ligand atoms (except for dummy atoms).
+    ligand_atoms = universe.select_atoms('resname MOL')
+    ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
+    if mlmm:
         # Create ML system.
         system = MLPotential('ani2x').createMixedSystem(top.topology, system, ligand_atom_indices)
+    else:
+        ligand_atom_indices_set = set(ligand_atom_indices)
+
+        # Remove all ligand-ligand interactions.
+        forces = system.getForces()
+        force_indices_to_remove = []
+        for force_idx, force in enumerate(forces):
+            # Bonds.
+            if isinstance(force, openmm.HarmonicBondForce):
+                copied_force = openmm.HarmonicBondForce()
+                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
+                for bond_idx in range(force.getNumBonds()):
+                    pars = force.getBondParameters(bond_idx)
+                    # Add the interaction only if all particles belong to the ligand.
+                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:2]]):
+                        copied_force.addBond(*pars)
+
+            # Angles.
+            elif isinstance(force, openmm.HarmonicAngleForce):
+                copied_force = openmm.HarmonicAngleForce()
+                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
+                for angle_idx in range(force.getNumAngles()):
+                    pars = force.getAngleParameters(angle_idx)
+                    # Add the interaction only if all particles belong to the ligand.
+                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:3]]):
+                        copied_force.addAngle(*pars)
+
+            # Torsions.
+            elif isinstance(force, openmm.PeriodicTorsionForce):
+                copied_force = openmm.PeriodicTorsionForce()
+                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
+                for torsion_idx in range(force.getNumTorsions()):
+                    pars = force.getTorsionParameters(torsion_idx)
+                    # Add the interaction only if all particles belong to the ligand.
+                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:4]]):
+                        copied_force.addTorsion(*pars)
+
+            # Nonbonded.
+            elif isinstance(force, openmm.NonbondedForce):
+                # For the Nonbonded, we remove the ligand-ligand interactions by
+                # adding a bunch of exceptions. Note that with this implementation
+                # we remove also the ligand-ligand PME interactions, which we don't
+                # want but its effect is negligible.
+                for i, particle1 in enumerate(ligand_atom_indices[:-1]):
+                    for particle2 in ligand_atom_indices[i+1:]:
+                        force.addException(particle1, particle2, 0.0, 0.0, 0.0, replace=True)
+                # Do not remove this force.
+                continue
+
+            # Do not modify this force.
+            else:
+                continue
+
+            # Update system.
+            system.addForce(copied_force)
+            force_indices_to_remove.append(force_idx)
+
+        # Remove the old forces with the ligand-ligand interactions.
+        for force_idx in reversed(force_indices_to_remove):
+            system.removeForce(force_idx)
+
+    # Configure platform.
+    if torch.cuda.is_available():
+        platform = openmm.Platform.getPlatformByName('CUDA')
+        platform.setPropertyDefaultValue('Precision', 'double')
+    else:
+        platform = openmm.Platform.getPlatformByName('CPU')
 
     # Create context.
     context = openmm.Context(
         system,
         openmm.VerletIntegrator(1.0*openmm.unit.femtoseconds),
-        openmm.Platform.getPlatformByName('CUDA' if torch.cuda.is_available() else 'CPU'),
+        platform,
     )
 
     return context
@@ -384,71 +573,26 @@ def create_gmx_to_cpmd_atom_indices_map(
 # TFEP MAP
 # =============================================================================
 
-def find_close_stable_atoms(
-        central_atoms_selection: str,
-        universe: MDAnalysis.Universe,
-        max_n_frames: Optional[int],
-        distance_threshold: pint.Quantity = 3. * UNIT.angstrom,
-        stability_threshold: float = 0.75,
-) -> torch.Tensor:
-    """Return the indices of the atoms that are stably close to other atoms.
+def fix_universe_elements(universe):
+    """Fix the element names of the atoms in the universe."""
+    special_types = {
+        'DUM_f': 'F',
+        'DUM_ha': 'H',
+        'DUM_hn': 'H',
+        'amber99_338': 'Na',
+        'amber99_333': 'Cl',
+    }
 
-    These are selected as the atoms that are within distance_threshold Angstrom
-    from any of the central atoms for at least stability_threshold% of the
-    trajectory.
-
-    Parameters
-    ----------
-    central_atoms_selection : str
-        The MDAnalysis selection string for the central atoms.
-    universe : MDAnalysis.Universe
-        The MDAnalysis Universe object holding the trajectory.
-    max_n_frames : int or None
-        Maximum number of frames to read from the trajectory to determine the
-        stability of the atoms.
-    distance_threshold : pint.Quantity, optional
-        The distance threshold to be considered neighbor atoms.
-    stability_threshold : float, optional
-        A number between 0.0 and 1.0 representing the percentage of the frames
-        in which the atom should be close to any mapped atom to be included in
-        the conditioning atoms.
-
-    Returns
-    -------
-    indices : torch.Tensor
-        The indices (0-based) of the atoms.
-
-    """
-    distance_threshold_angstrom = distance_threshold.to(UNIT.angstrom).magnitude
-
-    # Select atoms that are close (within 3 Angstrom) to the mapped atoms.
-    central_atoms_group = universe.select_atoms(central_atoms_selection)
-    neighbor_atom_group = universe.select_atoms(
-        f'around {distance_threshold_angstrom} group central',
-        updating=True, central=central_atoms_group,
-    )
-
-    # We select up to ~500 frames to speed this up.
-    step = max(1, int(len(universe.trajectory) / 500))
-
-    # Count occurrences in which the atoms where close.
-    n_frames = 0
-    atom_counts = collections.Counter()
-    for ts in universe.trajectory[::step]:
-        atom_counts.update(neighbor_atom_group.ix)
-        n_frames += 1
-
-    # Select the ones staying closed to the mapped for at least 75% of the time.
-    atom_indices, atom_counts = zip(*atom_counts.most_common())
-    atom_counts = np.array(atom_counts) / n_frames
-    last_atom_idx = np.searchsorted(-atom_counts, -stability_threshold)
-
-    if last_atom_idx == 0:
-        indices = None
-    else:
-        indices = np.sort(atom_indices[:last_atom_idx])
-
-    return torch.tensor(indices)
+    # Infer atom elements from types.
+    atom_elements = []
+    for atom in universe.atoms:
+        try:
+            element = special_types[atom.type]
+        except KeyError:
+            element = atom.type[0].upper()
+        atom_elements.append(element)
+    universe.del_TopologyAttr('element')
+    universe.add_TopologyAttr('element', atom_elements)
 
 
 class TFEPMap(MixedMAFMap):
@@ -490,6 +634,7 @@ class TFEPMap(MixedMAFMap):
             the disk.
 
         """
+        # Configure multiple dataloaders.
         if dataloader_num_workers > 0:
             dataloader_kwargs = dict(
                 num_workers=dataloader_num_workers,
@@ -500,6 +645,10 @@ class TFEPMap(MixedMAFMap):
         else:
             dataloader_kwargs = None
 
+        # Read in conditioning, origin, axes, and water atom indices.
+        cached_atom_indices = np.load(os.path.join(CACHE_DIR_PATH, 'atom_indices.npz'))
+
+        # Init.
         super().__init__(
             potential_energy_func=potential_energy_func,
             topology_file_path=topology_file_path,
@@ -507,14 +656,20 @@ class TFEPMap(MixedMAFMap):
             temperature=TEMPERATURE,
             batch_size=batch_size,
             mapped_atoms=self.MAPPED_ATOMS_SELECTION,
-            conditioning_atoms=None,  # Determined automatically in determine_atom_indices.
-            origin_atom=None,  # Determined automatically in determine_atom_indices.
-            axes_atoms=None,  # Determined automatically in determine_atom_indices.
+            conditioning_atoms=cached_atom_indices['conditioning_atom_indices'],
+            origin_atom=cached_atom_indices['origin_atom_idx'],
+            axes_atoms=cached_atom_indices['axes_atom_indices'],
             tfep_logger_dir_path=tfep_logger_dir_path,
             dataloader_kwargs=dataloader_kwargs,
-            auto_reference_frame=False,
+            # auto_reference_frame=False,  # default
             n_maf_layers=6,
         )
+
+        # Store water atom indices to exchange.
+        self.register_buffer('ref_water_dof_indices', atom_to_flattened_indices(
+            torch.as_tensor(cached_atom_indices['ref_water_atom_indices'])))
+        self.register_buffer('water_dof_indices', atom_to_flattened_indices(
+            torch.as_tensor(cached_atom_indices['water_atom_indices'])))
 
     def setup(self, *args, **kwargs):
         super().setup(*args, **kwargs)
@@ -526,25 +681,14 @@ class TFEPMap(MixedMAFMap):
                 self._potential_energy_func.openmm_context,  # This is now the path to the top file.
                 self.dataset.universe,
                 mlmm=True,
-                periodic=True,
             )
         elif isinstance(self._potential_energy_func, SQMMMPotential):
-            # Create a new System for the full system.
-            self._potential_energy_func.full_mm.openmm_context = configure_openmm_context(
-                self._potential_energy_func.full_mm.openmm_context,  # This is now the path to the top file.
+            # Create a new System for the full system minus the ligand.
+            self._potential_energy_func.mm.openmm_context = configure_openmm_context(
+                self._potential_energy_func.mm.openmm_context,  # This is now the path to the top file.
                 self.dataset.universe,
                 mlmm=False,
-                periodic=True,
             )
-
-            # Create a new System for the ligand only.
-            self._potential_energy_func.ligand_mm.openmm_context = configure_openmm_context(
-                self._potential_energy_func.ligand_mm.openmm_context,  # This is now the path to the top file.
-                self.dataset.universe,
-                mlmm=False,
-                periodic=False,
-            )
-
             # Find the ligand's atoms.
             ligand_atoms = self.dataset.universe.select_atoms('resname MOL')
             ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
@@ -554,39 +698,11 @@ class TFEPMap(MixedMAFMap):
             element_to_number = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'F': 9}
             ligand_elements = [a.element.upper() for a in ligand_atoms if not a.type.startswith('DUM')]
             numbers = np.array([element_to_number[x] for x in ligand_elements])
-            self._potential_energy_func.ligand_qm.numbers = numbers
-
-        # OpenMM requires unwrapped coordinates. However, MixedMAFMap goes
-        # through the whole trajectory to determine the limits of Cartesian
-        # coordinates and we go through the trajectory again to determine
-        # the conditioning atoms, which takes forever with the unwrap()
-        # transformation so we add it at the end of setup().
-        if isinstance(self._potential_energy_func, OpenMMPotential) or isinstance(self._potential_energy_func, SQMMMPotential):
-            self.dataset.universe.trajectory.add_transformations(
-                MDAnalysis.transformations.unwrap(self.dataset.universe.atoms))
+            self._potential_energy_func.qm.numbers = numbers
 
     def create_universe(self):
         universe = super().create_universe()
-
-        special_types = {
-            'DUM_f': 'F',
-            'DUM_ha': 'H',
-            'DUM_hn': 'H',
-            'amber99_338': 'Na',
-            'amber99_333': 'Cl',
-        }
-
-        # Infer atom elements from types.
-        atom_elements = []
-        for atom in universe.atoms:
-            try:
-                element = special_types[atom.type]
-            except KeyError:
-                element = atom.type[0].upper()
-            atom_elements.append(element)
-        universe.del_TopologyAttr('element')
-        universe.add_TopologyAttr('element', atom_elements)
-
+        fix_universe_elements(universe)
         return universe
 
     def create_dataset(self):
@@ -603,10 +719,10 @@ class TFEPMap(MixedMAFMap):
         repeat_start_indices = [n_samples_per_repeat*i + first_idx for i in range(n_repeats)]
 
         # Append last index of last repeat to simplify the for loop.
-        repeat_start_indices.append(len(dataset.universe.trajectory))
+        repeat_start_indices.append(len(dataset.universe.trajectory) + first_idx)
         indices = []
         for repeat_idx, repeat_start_idx in enumerate(repeat_start_indices[:-1]):
-            repeat_indices = range(repeat_start_idx+first_idx, repeat_start_indices[repeat_idx+1])
+            repeat_indices = range(repeat_start_idx, repeat_start_indices[repeat_idx+1]-first_idx)
             indices.extend(list(repeat_indices))
 
         # Subsample dataset.
@@ -615,63 +731,97 @@ class TFEPMap(MixedMAFMap):
         logger.info('Found a total of ' + str(len(dataset)) + ' samples')
         return dataset
 
-    def determine_atom_indices(self):
-        """Extends base class to automatically determine conditioning and reference atoms
+    def training_step(self, batch, batch_idx):
+        """Lightning method.
 
-        The conditioning atoms are selected as the protein atoms within 3 Angstrom
-        of any mapped atom for at least 75% of the trajectory.
-
-        Similarly, the origin, axis, and plane atoms are selected as the three
-        conditioning atoms that remain within 3 Angstrom from any mapped atom
-        for the longest time (the origin atom the most stable and the plane atom
-        the least among the three).
+        Execute a training step.
 
         """
-        # Select atoms that are close (within 3 Angstrom) to the mapped atoms.
-        mapped_atoms_group = self.dataset.universe.select_atoms(self.MAPPED_ATOMS_SELECTION)
-        neighbor_atom_group = self.dataset.universe.select_atoms(
-            'around 3 group mapped', updating=True, mapped=mapped_atoms_group)
+        # Shape (batch_size, 3*n_atoms).
+        x = batch['positions']
+        # Shape (batch_size, n_water_atoms).
+        batch_water_dof_indices = self.water_dof_indices[batch['trajectory_sample_index']]
 
-        # We select up to ~500 frames to speed this up.
-        step = max(1, int(len(self.dataset.universe.trajectory) / 500))
+        # Put the neighbor waters in the DOF indices mapped by the flow.
+        x_copy = x.clone()
+        x_copy[:, self.ref_water_dof_indices] = torch.gather(x, dim=1, index=batch_water_dof_indices)
 
-        # Count occurrences in which the atoms where close.
-        n_frames = 0
-        atom_counts = collections.Counter()
-        for ts in self.dataset.universe.trajectory[::step]:
-            atom_counts.update(neighbor_atom_group.ix)
-            n_frames += 1
+        # Forward.
+        result = self._flow(x_copy)
 
-        # Select the ones staying closed to the mapped for at least 75% of the time.
-        atom_indices, atom_counts = zip(*atom_counts.most_common())
-        atom_counts = np.array(atom_counts) / n_frames
-        last_atom_idx = np.searchsorted(-atom_counts, -0.75)
+        # Continuous flows also return a regularization term.
+        try:
+            y, log_det_J = result
+            reg = None
+        except ValueError:
+            y, log_det_J, reg = result
 
-        # We need at least three stable atoms to determine the reference atoms.
-        if last_atom_idx < 2:
-            raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
+        # Put back the mapped waters to their DOF indices.
+        y = torch.scatter(y, dim=1, index=batch_water_dof_indices, src=y[:, self.ref_water_dof_indices])
+        # Restore the original positions of the mapped DOF indices.
+        y[:, self.ref_water_dof_indices] = x[:, self.ref_water_dof_indices]
 
-        # super().determine_atom_indices will read conditioning and reference atoms from self.hparams.
-        self.hparams.conditioning_atoms = sorted(atom_indices[:last_atom_idx])
+        # Compute potentials and loss.
+        try:
+            potential_y = self._potential_energy_func(y, batch['dimensions'])
+        except KeyError:
+            # There are no box vectors.
+            potential_y = self._potential_energy_func(y)
 
-        # Select the three most stable atoms as reference atoms.
-        self.hparams.origin_atom = atom_indices[0]
-        self.hparams.axes_atoms = atom_indices[1:3]
+        # Convert potentials to units of kT.
+        potential_y = potential_y / self._kT
 
-        # Log the selected conditioning atom indices.
-        logger.info('Selected conditioning atoms: {}'.format(self.hparams.conditioning_atoms))
-        logger.info('Selected origin atom: {}'.format(self.hparams.origin_atom))
-        logger.info('Selected axes atoms: {}'.format(self.hparams.axes_atoms))
+        # Convert bias to units of kT.
+        try:
+            log_weights = batch['log_weights']
+        except KeyError:  # Unbiased simulation.
+            try:
+                log_weights = batch['bias'] / self._kT
+            except KeyError:
+                log_weights = None
 
-        # Resolve all atom indices.
-        super().determine_atom_indices()
+        # Compute loss.
+        loss = self._loss_func(target_potentials=potential_y, log_det_J=log_det_J, log_weights=log_weights)
+
+        # Add regularization for continuous flows.
+        if reg is not None:
+            loss = loss + reg.mean()
+
+        # Log potentials.
+        self._tfep_logger.save_train_tensors(
+            tensors={
+                'dataset_sample_index': batch['dataset_sample_index'],
+                'trajectory_sample_index': batch['trajectory_sample_index'],
+                'potential': potential_y,
+                'log_det_J': log_det_J,
+            },
+            epoch_idx=self.trainer.current_epoch,
+            batch_idx=batch_idx,
+        )
+
+        # Log loss.
+        self.log('loss', loss)
+
+        return loss
+
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(self._flow.parameters(), lr=0.0001)
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.997)
+        return {
+            'optimizer': optimizer,
+            'lr_scheduler': {
+                'scheduler': scheduler,
+                'interval': 'step',
+                'frequency': 1,
+            }
+        }
 
 
 # =============================================================================
 # MAIN
 # =============================================================================
 
-def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
+def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug=False, seed=None):
     """Train the normalizing flow and saves all the single-point potential energies."""
     # Use double throughout since the NN is not the bottleneck in memory/speed.
     set_worker_default_dtype(worker=None)
@@ -700,7 +850,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
         profiler = None
 
         # Root output directory where energies, checkpoints, and logs are saved.
-        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(**format_kwargs)
+        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
 
         # Whether to run multiple instances of MiMiC to compute single-point
         # energies and forces serially or in parallel.
@@ -712,7 +862,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
         max_steps = 1
         cleanup_mimic_working_dir = False
         profiler = 'simple'
-        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH_DEBUG.format(**format_kwargs)
+        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name='debug-'+output_dir_name, **format_kwargs)
         serial = True
 
     # If we don't find SLURM variables we assume we're running locally and
@@ -730,6 +880,10 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
     n_cpus_per_node = n_cpus_per_task * n_tasks_per_node
     torch.set_num_threads(n_cpus_per_node)
 
+    # All structure files should have the same topology information. We take that
+    # of the NVT simulation. The coordinates are read from the trajectory files.
+    structure_file_path = os.path.join(EDGE_DIR_PATH, 'eq_nvt', 'state{state}_{phase}', 'eqnvtout.gro').format(**format_kwargs)
+
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
     repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
@@ -737,9 +891,6 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
     # We aggregate the trajectories of all repeats.
     trajectory_file_paths = []
     for repeat_dir_path in repeat_dir_paths:
-        # All structure files should have the same topology information. We take that
-        # of the last repeat. The coordinates are read from the trajectory files.
-        structure_file_path = os.path.join(repeat_dir_path, 'eqout.gro')
         trajectory_file_paths.append(os.path.join(repeat_dir_path, 'traj.trr'))
 
     # Collect various paths to input files/directories.
@@ -761,8 +912,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
             )
         elif potential == 'sqm':
             potential_energy_func = SQMMMPotential(
-                full_top_input_file_path=top_input_file_path,
-                ligand_top_input_file_path=os.path.join(SCRIPT_DIR_PATH, 'vacuum', 'lig_p38a_2g', 'MOL.top'),
+                top_input_file_path=top_input_file_path,
                 parallelization_strategy=parallelization_strategy,
             )
         elif potential == 'dft':
@@ -788,7 +938,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
             coordinates_file_path=trajectory_file_paths,
             batch_size=batch_size,
             tfep_logger_dir_path=os.path.join(root_output_dir_path, 'tfep_logs'),
-            dataloader_num_workers=2,
+            dataloader_num_workers=1,
         )
 
         # Train.
@@ -807,6 +957,7 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
             max_epochs=max_epochs,
             max_steps=max_steps,
             log_every_n_steps=1,  # Log at every training step.
+            gradient_clip_val=2000,  # Clip gradients.
             profiler=profiler,
             default_root_dir=root_output_dir_path,  # Where to save logs (if different from ModelCheckpoint).
         )
@@ -817,48 +968,155 @@ def train_tfep_map(edge, state, phase, potential='dft', debug=False, seed=None):
         shutil.rmtree(root_mimic_working_dir_path)
 
 
-def run_tfep_analysis(edge, state, phase):
-    """Compute the free energy."""
-    ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
-    # TODO: DOUBLE CHECK THIS. IT MIGHT BE DIFFERENT FOR PROTEIN AND WATER.
-    gmx_energy_potential_idx = 10  # Index selecting "Potential" with gmx energy.
+def run_preprocess(edge, state, phase, max_n_samples=5000):
+    """Find matched waters and conditioning atoms."""
+    import statistics
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(edge=edge, state=state, phase=phase)
 
-    # Read the data in the TFEP cache (DFT potentials).
-    tfep_cache_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(**format_kwargs), 'tfep_logs')
-    tfep_cache = tfep.io.TFEPLogger(tfep_cache_dir_path)
-    data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
-
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
     repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
+    n_repeats = len(repeat_dir_paths)
+
+    # We aggregate the trajectories of all repeats.
+    trajectory_file_paths = []
+    for repeat_dir_path in repeat_dir_paths:
+        trajectory_file_paths.append(os.path.join(repeat_dir_path, 'traj.trr'))
+
+    # Create the universe.
+    universe = MDAnalysis.Universe(
+        os.path.join(SIMULATION_DIR_PATH.format(**format_kwargs), 'eq.tpr'),
+        *trajectory_file_paths
+    )
+    fix_universe_elements(universe)
+
+    # Get a distribution of number of waters around ligand.
+    max_n_samples = min(len(universe.trajectory), max_n_samples)
+    step = int(np.ceil(len(universe.trajectory) / max_n_samples))
+    neighbor_waters_counter = collections.Counter()  # Count number of frames for a given number of neighbor waters.
+    frame_indices = {}  # Map from number of neighbor waters to frame index.
+
+    # Setup for counting heavy atoms
+    n_frames = 0
+    protein_atom_counter = collections.Counter()
+
+    print('Number of water histogram:')
+    for frame_idx, _ in enumerate(universe.trajectory[::step]):
+        n_frames += 1
+
+        # Waters. Collect only water oxygens.
+        water_neighbor_4A_atom_group = universe.select_atoms('name OW and around 4 resname MOL')
+        n_waters = len(water_neighbor_4A_atom_group)
+        neighbor_waters_counter[n_waters] += 1
+        try:
+            frame_indices[n_waters].append(frame_idx*step)
+        except KeyError:
+            frame_indices[n_waters] = [frame_idx*step]
+        print('\r', neighbor_waters_counter, end='')
+
+        # Protein. Collect only heavy atoms from protein.
+        heavy_neighbor_4A_atom_group = universe.select_atoms('(around 4 resname MOL) and not (name H* or resname SOL)')
+        protein_atom_counter.update(heavy_neighbor_4A_atom_group.ix)
+    print()
+
+    # Select heavy atoms close to ligand for 50% of time.
+    atom_indices, atom_counts = zip(*protein_atom_counter.most_common())
+    atom_counts = np.array(atom_counts) / n_frames
+    stability_threshold = 0.50
+    last_atom_idx = np.searchsorted(-atom_counts, -stability_threshold)
+
+    # We need at least three stable atoms to determine the origin and axes atoms.
+    if last_atom_idx < 2:
+        raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
+
+    # Select the three most stable atoms as reference atoms.
+    origin_atom_idx = atom_indices[0]
+    axes_atom_indices = atom_indices[1:3]
+
+    # TODO: ADD CHECK THAT ORIGIN AND AXES ATOMS ARE NOT COLLINEAR
+
+    # Select conditioning atoms.
+    conditioning_atom_indices = sorted(atom_indices[:last_atom_idx])
+
+    # Log the selected conditioning atom indices.
+    logger.info(f'Selected protein conditioning atoms: {conditioning_atom_indices}')
+    logger.info(f'Selected origin atom: {origin_atom_idx}')
+    logger.info(f'Selected axes atoms: {axes_atom_indices}')
+
+    # Print water statistics.
+    logger.info(f'Mean number of waters: {statistics.mean(neighbor_waters_counter)}')
+    logger.info(f'Median number of waters: {statistics.median(neighbor_waters_counter)}')
+    logger.info(f'Standard deviation: {statistics.stdev(neighbor_waters_counter)}')
+
+    # Select as reference frame a random structure with the number of waters we want.
+    # We take the first frame with the most common number of waters.
+    ref_n_waters = neighbor_waters_counter.most_common()[0][0]
+    ref_frame_idx = frame_indices[ref_n_waters][0]
+    logger.info(f'Selected number of waters: {ref_n_waters}')
+    logger.info(f'Reference frame idx: {ref_frame_idx}')
+
+    # Create a copy of the universe and set it to the reference frame.
+    ref_universe = universe.copy()
+    ref_universe.trajectory[ref_frame_idx]
+
+    # Save the positions of the oxygen atoms in the reference frame.
+    ref_oxygen_atom_group = ref_universe.select_atoms('name OW and around 4 resname MOL')
+    ref_oxygen_positions = ref_oxygen_atom_group.positions
+    logger.info(f'Reference frame water oxygen indices: {ref_oxygen_atom_group.ix}')
+
+    # Pass to match_waters all constant arguments.
+    task = functools.partial(
+        match_waters,
+        ref_universe=ref_universe,
+        ref_frame_idx=ref_frame_idx,
+        ref_oxygen_atom_indices=ref_oxygen_atom_group.ix,
+        ref_oxygen_positions=ref_oxygen_positions,
+        ref_n_waters=ref_n_waters,
+        edge=edge,
+        state=state,
+        phase=phase,
+    )
+
+    # Process repeats in parallel.
+    mp_context = torch.multiprocessing.get_context('forkserver')
+    process_indices = mp_context.Queue()
+    for process_idx in range(n_repeats):
+        process_indices.put(process_idx)
+    with mp_context.Pool(n_repeats, initializer=set_global_srun_options, initargs=(process_indices,)) as pool:
+        oxygen_atom_indices = pool.map(task, repeat_dir_paths)
+        oxygen_atom_indices = np.concatenate(oxygen_atom_indices)
+
+    # TODO: Match the hydrogens for each water molecule.
+
+    # As conditioning atoms we take both stable protein and surrounding water atoms.
+    conditioning_atom_indices = sorted(conditioning_atom_indices + ref_oxygen_atom_group.ix.tolist())
+
+    # Save everything.
+    os.makedirs(CACHE_DIR_PATH, exist_ok=True)
+    np.savez(
+        os.path.join(CACHE_DIR_PATH, 'atom_indices.npz'),
+        conditioning_atom_indices=np.array(conditioning_atom_indices),
+        ref_water_atom_indices=ref_oxygen_atom_group.ix,
+        origin_atom_idx=np.array(origin_atom_idx),
+        axes_atom_indices=np.array(axes_atom_indices),
+        water_atom_indices=oxygen_atom_indices,
+    )
+
+
+def run_estimate(edge, state, phase, output_dir_name='tfep'):
+    """Compute the free energy."""
+    # Kwargs dictionary to be passed to format() to determine various file/directory paths.
+    format_kwargs = dict(edge=edge, state=state, phase=phase)
+
+    # Read the data in the TFEP cache (DFT potentials).
+    tfep_cache_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs), 'tfep_logs')
+    tfep_cache = tfep.io.TFEPLogger(tfep_cache_dir_path)
+    data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
     # Read the reference potentials from the GROMACS output files.
-    ref_potentials = []
-    for repeat_dir_path in repeat_dir_paths:
-        ref_potentials_file_path = os.path.join(repeat_dir_path, 'ener.xvg')
-
-        # GROMACS outputs the energies in .edr format. Convert them to xvg if
-        # we didn't do it in a previous analysis.
-        if not os.path.isfile(ref_potentials_file_path):
-            edr_file_path = os.path.join(repeat_dir_path, 'ener.edr')
-
-            # echo 10 | gmx_mpi_d energy -f ener.edr -o ener.xvg
-            echo_cmd = ["echo", str(gmx_energy_potential_idx)]
-            gmx_energy_cmd = ['gmx_mpi_d', 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
-            with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
-                with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
-                    p2.communicate()
-
-        # Read all the reference potentials from the XVG.
-        with open(ref_potentials_file_path, 'r') as f:
-            repeat_ref_potentials = np.loadtxt(f, usecols=ref_energy_col_idx, comments=['#', '@'])
-        ref_potentials.append(torch.from_numpy(repeat_ref_potentials))
-
-    # Transform into a single array.
-    ref_potentials = torch.cat(ref_potentials)
+    ref_potentials = read_reference_potentials(edge, state, phase)
 
     # Filter out the reference potentials that have not been computed.
     ref_potentials = ref_potentials[data['trajectory_sample_index']]
@@ -876,7 +1134,8 @@ def run_tfep_analysis(edge, state, phase):
     work = mapped_potentials - ref_potentials
 
     # Compute the free energy and work statistics with the whole dataset.
-    df = tfep.analysis.fep_estimator(work, kT=kT)
+    fep_estimator = functools.partial(tfep.analysis.fep_estimator, kT=kT)
+    df = fep_estimator(work)
 
     # Compute some statistics.
     potential_err = work - df
@@ -904,7 +1163,7 @@ def run_tfep_analysis(edge, state, phase):
     result['bootstrap_sample_size'] = [10, 20, 50, 100, 200, 500, 1000, len(work)]
     result['df']['bootstrap'] = tfep.analysis.bootstrap(
         data=work,
-        statistic=tfep.analysis.fep_estimator,
+        statistic=fep_estimator,
         n_resamples=5000,
         bootstrap_sample_size=result['bootstrap_sample_size'],
         take_first_only=True,
@@ -943,23 +1202,42 @@ def run_tfep_analysis(edge, state, phase):
 if __name__ == '__main__':
     # The arguments passed through the command line overwrite the SLURM variables.
     import argparse
+
+    # Main parser.
     parser = argparse.ArgumentParser()
 
-    # Options for both standard and targeted reweighting.
-    parser.add_argument('--edge', type=str, dest='edge',
+    # Parent parsers for shared arguments.
+    parent_parser = argparse.ArgumentParser(add_help=False)
+    parent_parser.add_argument('--edge', type=str, dest='edge',
                         help='The name of the edge (e.g., "p38a_2g_p38a_2f".')
-    parser.add_argument('--state', type=str, dest='state',
+    parent_parser.add_argument('--state', type=str, dest='state',
                         help='The alchemical state to reweight (i.e., "A" or "B").')
-    parser.add_argument('--phase', type=str, dest='phase',
+    parent_parser.add_argument('--phase', type=str, dest='phase',
                         help='The phase to reweight (i.e., "protein" or "water")')
-    parser.add_argument('--potential', type=str, dest='potential',
-                        help='One between "mock", "dft", "sqm", and "ml". The potential energy function.')
-    parser.add_argument('--df', dest='compute_df', action='store_true',
-                        help='Use the cached potential to compute the free energy difference.')
-    parser.add_argument('--debug', dest='debug', action='store_true',
-                        help='Set the training to run a single DFT calculation using a serial strategy and with profiling.')
-    parser.add_argument('--seed', type=int, dest='seed',
-                        help='The seed for numpy and pytorch.')
+    parent_parser.add_argument('--seed', type=int, dest='seed',
+                               help='The seed for numpy and pytorch.')
+
+    # Parent parser for train and estimate.
+    parent2_parser = argparse.ArgumentParser(add_help=False)
+    parent2_parser.add_argument('--outdir', type=str, dest='output_dir_name', default='tfep',
+                                help='The name of the folder where to save/read the results of the calculation (e.g., "tfep").')
+
+    # Sub commands.
+    subparsers = parser.add_subparsers(required=True, dest='subprogram')
+    parser_preprocess = subparsers.add_parser('preprocess', parents=[parent_parser],
+                                              help='preprocess the trajectory before training.')
+    parser_train = subparsers.add_parser('train', parents=[parent_parser, parent2_parser],
+                                         help='train the NN and evaluate the target potentials')
+    parser_estimate = subparsers.add_parser('estimate', parents=[parent_parser, parent2_parser],
+                                            help='estimate the free energy from the "train" results.')
+
+    # train-only arguments.
+    parser_train.add_argument('--potential', type=str, dest='potential',
+                              help='One between "mock", "dft", "sqm", and "ml". The potential energy function.')
+    parser_train.add_argument('--debug', dest='debug', action='store_true',
+                              help='Set the training to run a single DFT calculation using a serial strategy and with profiling.')
+
+    # Parse.
     args = parser.parse_args()
 
     # Make sure the experiment is reproducible.
@@ -970,12 +1248,12 @@ if __name__ == '__main__':
         torch.manual_seed(args.seed)
     del args.seed
 
-    # Either train and evaluate potential energies or compute the free energy estimate.
-    if args.compute_df:
-        del args.compute_df
-        del args.debug
-        del args.potential
-        run_tfep_analysis(**vars(args))
+    # Execute subprogram.
+    subprogram = args.subprogram
+    del args.subprogram
+    if subprogram == 'preprocess':
+        run_preprocess(**vars(args))
+    elif subprogram == 'train':
+        run_train(**vars(args))
     else:
-        del args.compute_df
-        train_tfep_map(**vars(args))
+        run_estimate(**vars(args))
