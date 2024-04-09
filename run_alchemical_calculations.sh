@@ -18,15 +18,15 @@ source /p/usersoftware/ias-5/MODULES/JURECA-DC/gromacs-2020.4+plumed-2.6.2.sh
 date
 
 # Setup the calculations.
-python run_alchemical_calculations.py setup system
-#python run_alchemical_calculations.py setup min
-#python run_alchemical_calculations.py setup eqnvt
-#python run_alchemical_calculations.py setup eq
-#python run_alchemical_calculations.py setup ti
+python run_ff_calculations.py setup system
+#python run_ff_calculations.py setup min
+#python run_ff_calculations.py setup eqnvt
+#python run_ff_calculations.py setup eq
+#python run_ff_calculations.py setup ti
 
 # Run
-#python run_alchemical_calculations.py sbatch eq
-#python run_alchemical_calculations.py sbatch ti
+#python run_ff_calculations.py sbatch eq
+#python run_ff_calculations.py sbatch ti
 
 # Analyze
 #conda activate pmx
