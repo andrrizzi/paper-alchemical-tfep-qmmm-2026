@@ -91,8 +91,7 @@ MIMIC_MDP_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'mimic')
 MIMIC_INPUT_DIR_PATH = os.path.join(MIMIC_MDP_DIR_PATH, 'p38', 'edge_{edge}', 'state{state}_{phase}')
 
 # Root directory where the TFEP output is saved.
-ROOT_TFEP_OUTPUT_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'tfep', 'state{state}_{phase}')
-ROOT_TFEP_OUTPUT_DIR_PATH_DEBUG = os.path.join(EDGE_DIR_PATH, 'tfep-debug', 'state{state}_{phase}')
+ROOT_TFEP_OUTPUT_DIR_PATH = os.path.join(EDGE_DIR_PATH, '{output_dir_name}', 'state{state}_{phase}')
 
 # Global unit registry.
 UNIT = pint.UnitRegistry()
@@ -806,8 +805,8 @@ class TFEPMap(MixedMAFMap):
         return loss
 
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(self._flow.parameters(), lr=0.001)
-        scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.9955)
+        optimizer = torch.optim.AdamW(self._flow.parameters(), lr=0.0001)
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.997)
         return {
             'optimizer': optimizer,
             'lr_scheduler': {
@@ -822,7 +821,7 @@ class TFEPMap(MixedMAFMap):
 # MAIN
 # =============================================================================
 
-def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
+def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug=False, seed=None):
     """Train the normalizing flow and saves all the single-point potential energies."""
     # Use double throughout since the NN is not the bottleneck in memory/speed.
     set_worker_default_dtype(worker=None)
@@ -851,7 +850,7 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
         profiler = None
 
         # Root output directory where energies, checkpoints, and logs are saved.
-        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(**format_kwargs)
+        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
 
         # Whether to run multiple instances of MiMiC to compute single-point
         # energies and forces serially or in parallel.
@@ -863,7 +862,7 @@ def run_train(edge, state, phase, potential='dft', debug=False, seed=None):
         max_steps = 1
         cleanup_mimic_working_dir = False
         profiler = 'simple'
-        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH_DEBUG.format(**format_kwargs)
+        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name='debug-'+output_dir_name, **format_kwargs)
         serial = True
 
     # If we don't find SLURM variables we assume we're running locally and
@@ -1106,13 +1105,13 @@ def run_preprocess(edge, state, phase, max_n_samples=5000):
     )
 
 
-def run_estimate(edge, state, phase):
+def run_estimate(edge, state, phase, output_dir_name='tfep'):
     """Compute the free energy."""
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(edge=edge, state=state, phase=phase)
 
     # Read the data in the TFEP cache (DFT potentials).
-    tfep_cache_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(**format_kwargs), 'tfep_logs')
+    tfep_cache_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs), 'tfep_logs')
     tfep_cache = tfep.io.TFEPLogger(tfep_cache_dir_path)
     data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
@@ -1218,13 +1217,18 @@ if __name__ == '__main__':
     parent_parser.add_argument('--seed', type=int, dest='seed',
                                help='The seed for numpy and pytorch.')
 
+    # Parent parser for train and estimate.
+    parent2_parser = argparse.ArgumentParser(add_help=False)
+    parent2_parser.add_argument('--outdir', type=str, dest='output_dir_name', default='tfep',
+                                help='The name of the folder where to save/read the results of the calculation (e.g., "tfep").')
+
     # Sub commands.
     subparsers = parser.add_subparsers(required=True, dest='subprogram')
     parser_preprocess = subparsers.add_parser('preprocess', parents=[parent_parser],
                                               help='preprocess the trajectory before training.')
-    parser_train = subparsers.add_parser('train', parents=[parent_parser],
+    parser_train = subparsers.add_parser('train', parents=[parent_parser, parent2_parser],
                                          help='train the NN and evaluate the target potentials')
-    parser_estimate = subparsers.add_parser('estimate', parents=[parent_parser],
+    parser_estimate = subparsers.add_parser('estimate', parents=[parent_parser, parent2_parser],
                                             help='estimate the free energy from the "train" results.')
 
     # train-only arguments.
