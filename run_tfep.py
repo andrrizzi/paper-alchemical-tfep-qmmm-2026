@@ -71,9 +71,6 @@ GMX = 'gmx_mpi_d'
 # Path to this script.
 SCRIPT_DIR_PATH = os.path.dirname(os.path.realpath(__file__))
 
-# Folder containing some cached data.
-CACHE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'cache')
-
 # Contain all MD and TFEP output for an edge.
 EDGE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_{edge}')
 
@@ -92,6 +89,9 @@ MIMIC_INPUT_DIR_PATH = os.path.join(MIMIC_MDP_DIR_PATH, 'p38', 'edge_{edge}', 's
 
 # Root directory where the TFEP output is saved.
 ROOT_TFEP_OUTPUT_DIR_PATH = os.path.join(EDGE_DIR_PATH, '{output_dir_name}', 'state{state}_{phase}')
+
+# Folder containing some cached data.
+CACHE_DIR_PATH = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH, 'cache')
 
 # Global unit registry.
 UNIT = pint.UnitRegistry()
@@ -607,6 +607,7 @@ class TFEPMap(MixedMAFMap):
             coordinates_file_path: str | Sequence[str],
             batch_size: int,
             tfep_logger_dir_path: str,
+            cache_dir_path: str,
             dataloader_num_workers: int,
     ):
         """Constructor.
@@ -629,6 +630,8 @@ class TFEPMap(MixedMAFMap):
         tfep_logger_dir_path : str
             The path where to save TFEP-related information (potential energies,
             sample indices, etc.).
+        cache_dir_path : str
+            The path to the cache folder.
         dataloader_num_workers : int
             Number of parallel ``DataLoader`` workers used to load batches from
             the disk.
@@ -646,7 +649,7 @@ class TFEPMap(MixedMAFMap):
             dataloader_kwargs = None
 
         # Read in conditioning, origin, axes, and water atom indices.
-        cached_atom_indices = np.load(os.path.join(CACHE_DIR_PATH, 'atom_indices.npz'))
+        cached_atom_indices = np.load(os.path.join(cache_dir_path, 'atom_indices.npz'))
 
         # Init.
         super().__init__(
@@ -849,9 +852,6 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
         # See https://lightning.ai/docs/pytorch/stable/tuning/profiler.html
         profiler = None
 
-        # Root output directory where energies, checkpoints, and logs are saved.
-        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
-
         # Whether to run multiple instances of MiMiC to compute single-point
         # energies and forces serially or in parallel.
         serial = False if potential in {'dft', 'sqm'} else True
@@ -862,8 +862,11 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
         max_steps = 1
         cleanup_mimic_working_dir = False
         profiler = 'simple'
-        root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name='debug-'+output_dir_name, **format_kwargs)
         serial = True
+        output_dir_name = 'debug-'+output_dir_name
+
+    # Root output directory where energies, checkpoints, and logs are saved.
+    root_output_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
 
     # If we don't find SLURM variables we assume we're running locally and
     # run two tasks (1 for GROMACS and 1 for CPMD) on a single node.
@@ -938,6 +941,7 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
             coordinates_file_path=trajectory_file_paths,
             batch_size=batch_size,
             tfep_logger_dir_path=os.path.join(root_output_dir_path, 'tfep_logs'),
+            cache_dir_path=CACHE_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs),
             dataloader_num_workers=1,
         )
 
@@ -968,7 +972,7 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
         shutil.rmtree(root_mimic_working_dir_path)
 
 
-def run_preprocess(edge, state, phase, max_n_samples=5000):
+def run_preprocess(edge, state, phase, output_dir_name='tfep', max_n_samples=5000):
     """Find matched waters and conditioning atoms."""
     import statistics
 
@@ -1037,7 +1041,7 @@ def run_preprocess(edge, state, phase, max_n_samples=5000):
 
     # TODO: ADD CHECK THAT ORIGIN AND AXES ATOMS ARE NOT COLLINEAR
 
-    # Select conditioning atoms.
+    # Select the conditioning protein atoms. The conditioning water atoms will be added later.
     conditioning_atom_indices = sorted(atom_indices[:last_atom_idx])
 
     # Log the selected conditioning atom indices.
@@ -1094,9 +1098,10 @@ def run_preprocess(edge, state, phase, max_n_samples=5000):
     conditioning_atom_indices = sorted(conditioning_atom_indices + ref_oxygen_atom_group.ix.tolist())
 
     # Save everything.
-    os.makedirs(CACHE_DIR_PATH, exist_ok=True)
+    cache_dir_path = CACHE_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
+    os.makedirs(cache_dir_path, exist_ok=True)
     np.savez(
-        os.path.join(CACHE_DIR_PATH, 'atom_indices.npz'),
+        os.path.join(cache_dir_path, 'atom_indices.npz'),
         conditioning_atom_indices=np.array(conditioning_atom_indices),
         ref_water_atom_indices=ref_oxygen_atom_group.ix,
         origin_atom_idx=np.array(origin_atom_idx),
@@ -1111,9 +1116,9 @@ def run_estimate(edge, state, phase, output_dir_name='tfep'):
     format_kwargs = dict(edge=edge, state=state, phase=phase)
 
     # Read the data in the TFEP cache (DFT potentials).
-    tfep_cache_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs), 'tfep_logs')
-    tfep_cache = tfep.io.TFEPLogger(tfep_cache_dir_path)
-    data = tfep_cache.read_train_tensors(epoch_idx=0, remove_nans='potential')
+    tfep_logger_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs), 'tfep_logs')
+    tfep_logger = tfep.io.TFEPLogger(tfep_logger_dir_path)
+    data = tfep_logger.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
     # Read the reference potentials from the GROMACS output files.
     ref_potentials = read_reference_potentials(edge, state, phase)
@@ -1193,8 +1198,8 @@ def run_estimate(edge, state, phase, output_dir_name='tfep'):
     print()
 
     # Save everything on disk.
-    os.makedirs(tfep_cache_dir_path, exist_ok=True)
-    with open(os.path.join(tfep_cache_dir_path, 'analysis.json'), 'w') as f:
+    os.makedirs(tfep_logger_dir_path, exist_ok=True)
+    with open(os.path.join(tfep_logger_dir_path, 'analysis.json'), 'w') as f:
         json.dump(result, f)
 
 
@@ -1216,19 +1221,16 @@ if __name__ == '__main__':
                         help='The phase to reweight (i.e., "protein" or "water")')
     parent_parser.add_argument('--seed', type=int, dest='seed',
                                help='The seed for numpy and pytorch.')
-
-    # Parent parser for train and estimate.
-    parent2_parser = argparse.ArgumentParser(add_help=False)
-    parent2_parser.add_argument('--outdir', type=str, dest='output_dir_name', default='tfep',
-                                help='The name of the folder where to save/read the results of the calculation (e.g., "tfep").')
+    parent_parser.add_argument('--outdir', type=str, dest='output_dir_name', default='tfep',
+                               help='The name of the folder where to save/read the results of the calculation (e.g., "tfep").')
 
     # Sub commands.
     subparsers = parser.add_subparsers(required=True, dest='subprogram')
     parser_preprocess = subparsers.add_parser('preprocess', parents=[parent_parser],
                                               help='preprocess the trajectory before training.')
-    parser_train = subparsers.add_parser('train', parents=[parent_parser, parent2_parser],
+    parser_train = subparsers.add_parser('train', parents=[parent_parser],
                                          help='train the NN and evaluate the target potentials')
-    parser_estimate = subparsers.add_parser('estimate', parents=[parent_parser, parent2_parser],
+    parser_estimate = subparsers.add_parser('estimate', parents=[parent_parser],
                                             help='estimate the free energy from the "train" results.')
 
     # train-only arguments.
