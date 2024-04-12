@@ -2,18 +2,24 @@
 
 #SBATCH --time=0-04:00:00
 
-#SBATCH --cpus-per-task=32
-#SBATCH --ntasks-per-node=4
-#SBATCH --nodes=1
+#SBATCH --cpus-per-task=4  # THIS IS OVERWRITTEN BY THE OPTIONS IN run_ff_calculations.py
+#SBATCH --ntasks-per-node=12  # THIS IS OVERWRITTEN BY THE OPTIONS IN run_ff_calculations.py
+#SBATCH --nodes=1  # THIS IS OVERWRITTEN BY THE OPTIONS IN run_ff_calculations.py
 
 #SBATCH --job-name=ti
 #SBATCH --output=ti.%j.out
 
-#SBATCH --account=trp2020
+#SBATCH --account=fluc-gs
+
+
+# Environment.
+export OMP_PROC_BIND=true
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK}
+export SRUN_CPUS_PER_TASK=${SLURM_CPUS_PER_TASK}
 
 
 # Load gromacs.
-source /p/usersoftware/ias-5/MODULES/JURECA-DC/gromacs-2019.4+plumed-2.5.6.sh
+source /p/usersoftware/ias-5/MODULES/JUWELS/mimic_15.03.2023+plumed-2.8.1.sh
 
 
 # The REPEATDIR and FRAMEDIR environment variables are used to determine for which
@@ -21,5 +27,5 @@ source /p/usersoftware/ias-5/MODULES/JURECA-DC/gromacs-2019.4+plumed-2.5.6.sh
 # "sbatch --export=ALL,REPEATDIR='repeat-0',FRAMEDIR='frame0' ...".
 date
 cd ${REPEATDIR}/${FRAMEDIR}
-srun gmx_mpi mdrun -s ti.tpr -c tiout.gro -v -ntomp ${SLURM_CPUS_PER_TASK}
+srun --cpu-bind=threads --distribution=block:block:fcyclic gmx_mpi_d mdrun -s ti.tpr -c tiout.gro -pin on -v -ntomp ${SLURM_CPUS_PER_TASK}
 date
