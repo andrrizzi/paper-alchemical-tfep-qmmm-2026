@@ -5,7 +5,7 @@
 # =============================================================================
 
 """
-Setup the relative alchemical transformation edges of the PMX JACS dataset.
+Setup and launches the endpoint and the relative alchemical transformation edges of the PMX JACS dataset.
 
 The setup follows the steps in the following tutorial:
 
@@ -37,7 +37,7 @@ import sys
 N_REPEATS = 25
 
 # Various hardcoded paths and directory names.
-GMX = 'gmx_mpi'
+GMX = 'gmx_mpi_d'
 
 SCRIPT_DIR_PATH = os.path.dirname(os.path.realpath(__file__))
 
@@ -50,17 +50,16 @@ TI_SUBDIR_NAME = 'ti'
 
 SLURM_TEMPLATE_DIR_NAME = 'slurm_templates'
 
-# Options for sbatch optimized for the water/protein phase.
-# These were determined using slurm_templates/benchmark_results.py.
+# Options for sbatch optimized for the water/protein phase on JUWELS.
 SBATCH_WATER_OPTS = {
     '--nodes': 1,
-    '--ntasks-per-node': 8,
-    '--cpus-per-task': 16
+    '--cpus-per-task': 24,
+    '--ntasks-per-node': 2,
 }
 SBATCH_PROTEIN_OPTS = {
-    '--nodes': 2,
-    '--ntasks-per-node': 4,
-    '--cpus-per-task': 32
+    '--nodes': 1,
+    '--cpus-per-task': 6,
+    '--ntasks-per-node': 8,
 }
 
 
@@ -485,52 +484,72 @@ def _create_topology_directory(topology_dir_path):
     shutil.copyfile(os.path.join(SCRIPT_DIR_PATH, 'topol_shared', 'topol_water.top'), top_water_file_path)
 
 
-def setup_edge(edge_dir_path):
-    """Setup an edge of the relative alchemical binding calculation.
+def setup_system(system_dir_path):
+    """Setup the GROMACS input files for an endpoint or an edge of the relative alchemical binding calculation.
 
-    This creates 2 subfolders in ``edge_dir_path``:
+    Whether an endpoint or an edge is setup depends on the name of the ``system_dir_path``
+    folder. For example, if it is ``*/edge_p38a_2g_p38a_2f``, an edge is set up.
+    If it is ``*/lig_p38a_2g``, an endpoint calculation is set up.
+
+    This creates 2 subfolders in ``system_dir_path``:
 
     - A ``TOPOLOGY_SUBDIR_NAME`` directory including all the topology files of
       the protein (from ``p38/protein_amber``), and the water-phase topology
       (copied from the ``topol_shared`` directory).
-    - A ``SETUP_SUBDIR_NAME`` where the folders ``stateA_water``/``protein``
-      containing the solvated structures.
+    - A ``SETUP_SUBDIR_NAME`` with the subfolders ``(stateA_)water`` and
+      ``(stateA_)protein`` containing the solvated structures. The ``stateA_``
+      prefix is added only when setting up an edge.
 
     These files are used as input for the other calculations.
 
     Parameters
     ----------
-    edge_setup_dir_path : str
+    system_dir_path : str
         The path where to save the setup files for the edge
-        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f').
+        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
 
     """
     # Paths to various directories.
-    edge_setup_dir_path = os.path.join(edge_dir_path, SETUP_SUBDIR_NAME)
-    topology_dir_path = os.path.join(edge_dir_path, TOPOLOGY_SUBDIR_NAME)
-    edge_name = os.path.basename(os.path.normpath(edge_dir_path))  # e.g., "edge_p38a_2g_p38a_2f".
-    main_dir_path = os.path.dirname(os.path.dirname(edge_dir_path))  # e.g., "p38/".
+    system_setup_dir_path = os.path.join(system_dir_path, SETUP_SUBDIR_NAME)
+    topology_dir_path = os.path.join(system_dir_path, TOPOLOGY_SUBDIR_NAME)
+    main_dir_path = os.path.dirname(os.path.dirname(system_dir_path))  # e.g., "p38/".
     protein_dir_path = os.path.join(main_dir_path, 'protein_amber')
-    transformation_edge_dir_path = os.path.join(main_dir_path, 'transformations_gaff2', edge_name)
+
+    system_name = os.path.basename(os.path.normpath(system_dir_path))  # e.g., "edge_p38a_2g_p38a_2f" or "lig_p38a_2g".
+    is_edge = system_name.startswith('edge_')
+    if is_edge:
+        ligand_dir_path = os.path.join(main_dir_path, 'transformations_gaff2', system_name)
+        ligand_itp_path = os.path.join(ligand_dir_path, 'merged.itp')
+        ligand_pdb_path = os.path.join(ligand_dir_path, 'mergedA.pdb')
+        mdp_path = os.path.join('mdp', 'em_l0.mdp')
+        prefix_subdir = 'stateA_'
+    else:  # endpoint
+        ligand_dir_path = os.path.join(main_dir_path, 'ligands_gaff2', system_name)
+        ligand_itp_path = os.path.join(ligand_dir_path, 'MOL.itp')
+        ligand_pdb_path = os.path.join(ligand_dir_path, 'mol_gmx.pdb')
+        mdp_path = os.path.join('mdp', 'em.mdp')
+        prefix_subdir = ''
 
     # Create a temporary directory with the topology files since
     # these will be modified by solvate and genion.
     _create_topology_directory(topology_dir_path)
-    for file_name in ['ffMOL.itp', 'merged.itp']:
-        shutil.copyfile(os.path.join(transformation_edge_dir_path, file_name),
-                        os.path.join(topology_dir_path, file_name))
+    shutil.copyfile(os.path.join(ligand_dir_path, 'ffMOL.itp'), os.path.join(topology_dir_path, 'ffMOL.itp'))
+    # Both topol_water.top and topol_amber.top expect a merged.itp file.
+    shutil.copyfile(ligand_itp_path, os.path.join(topology_dir_path, 'merged.itp'))
 
-    # Create directories where to store the setup for the four phases of the calculation.
-    setup_subdir_names = ['stateA_water', 'stateA_protein']
+    # Create directories where to store the setup for the two phases of the calculation.
+    water_subdir_name = prefix_subdir + 'water'
+    protein_subdir_name = prefix_subdir + 'protein'
+    setup_subdir_names = [water_subdir_name, protein_subdir_name]
     for setup_subdir_name in setup_subdir_names:
         # Create subdirectory.
-        setup_subdir_path = os.path.join(edge_setup_dir_path, setup_subdir_name)
+        setup_subdir_path = os.path.join(system_setup_dir_path, setup_subdir_name)
         os.makedirs(setup_subdir_path, exist_ok=True)
 
-    # Place the two merged ligands in a box.
+    # Place the ligand in a box.
     editconf(
-        input_file_path=os.path.join(transformation_edge_dir_path, 'mergedA.pdb'),
-        output_file_path=os.path.join(edge_setup_dir_path, 'stateA_water', 'box.pdb'),
+        input_file_path=ligand_pdb_path,
+        output_file_path=os.path.join(system_setup_dir_path, water_subdir_name, 'box.pdb'),
         box_type='cubic',
         distance=1.5,
         log_file_name='box.log'
@@ -538,14 +557,14 @@ def setup_edge(edge_dir_path):
 
     # Merge the protein with the ligand and the crystallographic water and place them in a box.
     concatenate_pdbs(
-        os.path.join(edge_setup_dir_path, 'stateA_protein', 'protein_mergedA.pdb'),
+        os.path.join(system_setup_dir_path, protein_subdir_name, 'protein_ligand.pdb'),
         os.path.join(protein_dir_path, 'protein.pdb'),
-        os.path.join(transformation_edge_dir_path, 'mergedA.pdb'),
+        ligand_pdb_path,
         os.path.join(protein_dir_path, 'water.pdb')
     )
     editconf(
-        input_file_path=os.path.join(edge_setup_dir_path, 'stateA_protein', 'protein_mergedA.pdb'),
-        output_file_path=os.path.join(edge_setup_dir_path, 'stateA_protein', 'box.pdb'),
+        input_file_path=os.path.join(system_setup_dir_path, protein_subdir_name, 'protein_ligand.pdb'),
+        output_file_path=os.path.join(system_setup_dir_path, protein_subdir_name, 'box.pdb'),
         box_type='cubic',
         distance=1.5,
         log_file_name='box.log'
@@ -558,26 +577,26 @@ def setup_edge(edge_dir_path):
     ):
         # Solvate.
         solvate(
-            input_file_path=os.path.join(edge_setup_dir_path, setup_subdir_name, 'box.pdb'),
+            input_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'box.pdb'),
             solvent='spc216.gro',
-            output_file_path=os.path.join(edge_setup_dir_path, setup_subdir_name, 'water.pdb'),
+            output_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'water.pdb'),
             topology_file_path=os.path.join(topology_dir_path, top_file_name),
             log_file_name='water.log'
         )
 
         # Add ions. This requires creating a temporary tpr file with grompp.
         grompp(
-            structure_file_path=os.path.join(edge_setup_dir_path, setup_subdir_name, 'water.pdb'),
-            mdp_file_path=os.path.join('mdp', 'em_l0.mdp'),
+            structure_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'water.pdb'),
+            mdp_file_path=mdp_path,
             topology_file_path=os.path.join(topology_dir_path, top_file_name),
-            output_trp_file_path=os.path.join(edge_setup_dir_path, setup_subdir_name, 'water.tpr'),
+            output_trp_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'water.tpr'),
             maxwarn=2,
             log_file_name='ions.log'
         )
         genion(
-            tpr_file_path=os.path.join(edge_setup_dir_path, setup_subdir_name, 'water.tpr'),
+            tpr_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'water.tpr'),
             topology_file_path=os.path.join(topology_dir_path, top_file_name),
-            output_structure_file_path=os.path.join(edge_setup_dir_path, setup_subdir_name, 'ions.pdb'),
+            output_structure_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'ions.pdb'),
             positive_ion_name='NaJ',
             negative_ion_name='ClJ',
             concentration=0.15,
@@ -587,12 +606,70 @@ def setup_edge(edge_dir_path):
         )
 
 
-def create_min_input_files(edge_dir_path):
+def _create_input_files(
+        mdp_prefix,  # e.g., "em" or "eq_nvt
+        out_dir_path,  # e.g., "path/to/edge_p38a_2g_p38a_2f/min" or "path/to/lig_p38a_2g/min"
+        in_dir_path,
+        in_structure_file_name,
+):
+    """Run GROMPP to create the input files."""
+    system_dir_path = os.path.dirname(out_dir_path)
+    topology_dir_path = os.path.join(system_dir_path, TOPOLOGY_SUBDIR_NAME)
+
+    # Configure edge or endpoint.
+    system_name = os.path.basename(os.path.normpath(system_dir_path))
+    is_edge = system_name.startswith('edge_')
+    if is_edge:
+        prefixes = ['stateA_', 'stateB_']
+        mdp_file_names = [mdp_prefix+'_l0.mdp', mdp_prefix+'_l1.mdp']
+        setup_subdir_prefix = 'stateA_'
+    else:  # endpoint
+        prefixes = ['']
+        mdp_file_names = [mdp_prefix+'.mdp']
+        setup_subdir_prefix = ''
+
+    # Iterate over phases
+    for prefix, mdp_file_name in zip(prefixes, mdp_file_names):
+        for suffix, top_file_name in zip(
+                ['water', 'protein'],
+                ['topol_water.top', 'topol_amber.top']
+        ):
+            out_subdir_name = prefix + suffix
+            setup_subdir_name = setup_subdir_prefix + suffix
+
+            # Create output directory.
+            os.makedirs(os.path.join(out_dir_path, out_subdir_name), exist_ok=True)
+
+            # We performed a restrained minimization only for the protein.
+            structure_file_path = os.path.join(in_dir_path, setup_subdir_name, in_structure_file_name)
+
+            # The protein minimization is performed with positional restraints.
+            if mdp_prefix == 'em' and ('protein' in out_subdir_name):
+                restraint_positions_file_path = structure_file_path
+            else:
+                restraint_positions_file_path = None
+
+            grompp(
+                structure_file_path=structure_file_path,
+                mdp_file_path=os.path.join('mdp', mdp_file_name),
+                topology_file_path=os.path.join(topology_dir_path, top_file_name),
+                output_trp_file_path=os.path.join(out_dir_path, out_subdir_name, mdp_prefix+'.tpr'),
+                restraint_positions_file_path=restraint_positions_file_path,
+                maxwarn=1,
+                log_file_name=mdp_prefix+'.log'
+            )
+
+def create_min_input_files(system_dir_path):
     """Create the folder structure and the tpr files used for minimization.
 
-    This function creates a ``MIN_SUBDIR_NAME`` inside ``edge_dir_path`` with 4
-    subfolders: ``stateA_protein``, ``stateA_water``, ``stateB_protein``,
-    ``stateB_water``.
+    Whether an endpoint or an edge is setup depends on the name of the ``system_dir_path``
+    folder. For example, if it is ``*/edge_p38a_2g_p38a_2f``, an edge is set up.
+    If it is ``*/lig_p38a_2g``, an endpoint calculation is set up.
+
+    This function creates a ``MIN_SUBDIR_NAME`` inside ``system_dir_path`` with one
+    subfolder for each phase of the calculation. If an endpoint, it creates 2 subfolders:
+    ``protein`` and ``water``. If an edge, it creates 4 subfolders: ``stateA_protein``,
+    ``stateA_water``, ``stateB_protein``, ``stateB_water``.
 
     In each subfolder, the ``.tpr`` file necessary to run the minimization is
     created starting from the solvated structures in ``SETUP_SUBDIR_NAME``.
@@ -603,54 +680,30 @@ def create_min_input_files(edge_dir_path):
 
     Parameters
     ----------
-    edge_dir_path : str
-        The path where to save the input files for the edge
-        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f').
+    system_dir_path : str
+        The path where to save the input files
+        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
 
     """
-    # We save all the results of the minimizations in the subfolder "min".
-    edge_setup_dir_path = os.path.join(edge_dir_path, SETUP_SUBDIR_NAME)
-    topology_dir_path = os.path.join(edge_dir_path, TOPOLOGY_SUBDIR_NAME)
-    edge_min_dir_path = os.path.join(edge_dir_path, MIN_SUBDIR_NAME)
-
-    for prefix, mdp_file_name in zip(
-            ['stateA', 'stateB'],
-            ['em_l0.mdp', 'em_l1.mdp']
-    ):
-        for suffix, top_file_name in zip(
-                ['_water', '_protein'],
-                ['topol_water.top', 'topol_amber.top']
-        ):
-            min_subdir_name = prefix + suffix
-            setup_subdir_name = 'stateA' + suffix
-
-            # Create output directory.
-            os.makedirs(os.path.join(edge_min_dir_path, min_subdir_name), exist_ok=True)
-
-            # We performed a restrained minimization only for the protein.
-            structure_file_path = os.path.join(edge_setup_dir_path, setup_subdir_name, 'ions.pdb')
-            if 'protein' in min_subdir_name:
-                restraint_positions_file_path = structure_file_path
-            else:
-                restraint_positions_file_path = None
-
-            grompp(
-                structure_file_path=structure_file_path,
-                mdp_file_path=os.path.join('mdp', mdp_file_name),
-                topology_file_path=os.path.join(topology_dir_path, top_file_name),
-                output_trp_file_path=os.path.join(edge_min_dir_path, min_subdir_name, 'em.tpr'),
-                restraint_positions_file_path=restraint_positions_file_path,
-                maxwarn=1,
-                log_file_name='em.log'
-            )
+    _create_input_files(
+        mdp_prefix='em',
+        out_dir_path=os.path.join(system_dir_path, MIN_SUBDIR_NAME),
+        in_dir_path=os.path.join(system_dir_path, SETUP_SUBDIR_NAME),
+        in_structure_file_name='ions.pdb',
+    )
 
 
-def create_eq_nvt_input_files(edge_dir_path):
+def create_eq_nvt_input_files(system_dir_path):
     """Create the folder structure and the tpr files used for the initial NVT equilibration.
 
-    This function creates a ``EQ_NVT_SUBDIR_NAME`` inside ``edge_dir_path`` with 4
-    subfolders: ``stateA_protein``, ``stateA_water``, ``stateB_protein``,
-    ``stateB_water``.
+    Whether an endpoint or an edge is setup depends on the name of the ``system_dir_path``
+    folder. For example, if it is ``*/edge_p38a_2g_p38a_2f``, an edge is set up.
+    If it is ``*/lig_p38a_2g``, an endpoint calculation is set up.
+
+    This function creates a ``EQ_NVT_SUBDIR_NAME`` inside ``system_dir_path`` with one
+    subfolder for each phase of the calculation. If an endpoint, it creates 2 subfolders:
+    ``protein`` and ``water``. If an edge, it creates 4 subfolders: ``stateA_protein``,
+    ``stateA_water``, ``stateB_protein``, ``stateB_water``.
 
     In each subfolder, the ``.tpr`` file necessary to run the NVT equilibration is
     created starting from the minimized structures in ``MIN_SUBDIR_NAME``.
@@ -660,47 +713,30 @@ def create_eq_nvt_input_files(edge_dir_path):
 
     Parameters
     ----------
-    edge_dir_path : str
-        The path where to save the input files for the edge
-        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f').
+    system_dir_path : str
+        The path where to save the input files
+        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
 
     """
-    # Save the results of the equilibration in folder "eq_nvt".
-    topology_dir_path = os.path.join(edge_dir_path, TOPOLOGY_SUBDIR_NAME)
-    edge_min_dir_path = os.path.join(edge_dir_path, MIN_SUBDIR_NAME)
-    edge_eq_nvt_dir_path = os.path.join(edge_dir_path, EQ_NVT_SUBDIR_NAME)
-
-    for prefix, mdp_file_name in zip(
-            ['stateA', 'stateB'],
-            ['eq_nvt_l0.mdp', 'eq_nvt_l1.mdp']
-    ):
-        for suffix, top_file_name in zip(
-                ['_water', '_protein'],
-                ['topol_water.top', 'topol_amber.top']
-        ):
-            eqnvt_subdir_name = prefix + suffix
-            setup_subdir_name = 'stateA' + suffix
-
-            # Create output directory.
-            os.makedirs(os.path.join(edge_eq_nvt_dir_path, eqnvt_subdir_name), exist_ok=True)
-
-            # Run grompp
-            grompp(
-                structure_file_path=os.path.join(edge_min_dir_path, setup_subdir_name, 'emout.gro'),
-                mdp_file_path=os.path.join('mdp', mdp_file_name),
-                topology_file_path=os.path.join(topology_dir_path, top_file_name),
-                output_trp_file_path=os.path.join(edge_eq_nvt_dir_path, eqnvt_subdir_name, 'eq_nvt.tpr'),
-                maxwarn=1,
-                log_file_name='eq_nvt.log'
-            )
+    _create_input_files(
+        mdp_prefix='eq_nvt',
+        out_dir_path=os.path.join(system_dir_path, EQ_NVT_SUBDIR_NAME),
+        in_dir_path=os.path.join(system_dir_path, MIN_SUBDIR_NAME),
+        in_structure_file_name='emout.gro',
+    )
 
 
-def create_eq_input_files(edge_dir_path):
+def create_eq_input_files(system_dir_path):
     """Create the folder structure and the tpr files used for the equilibrium phase.
 
-    This function creates a ``EQ_SUBDIR_NAME`` inside ``edge_dir_path`` with 4
-    subfolders: ``stateA_protein``, ``stateA_water``, ``stateB_protein``,
-    ``stateB_water``.
+    Whether an endpoint or an edge is setup depends on the name of the ``system_dir_path``
+    folder. For example, if it is ``*/edge_p38a_2g_p38a_2f``, an edge is set up.
+    If it is ``*/lig_p38a_2g``, an endpoint calculation is set up.
+
+    This function creates a ``EQ_SUBDIR_NAME`` inside ``system_dir_path`` with one
+    subfolder for each phase of the calculation. If an endpoint, it creates 2 subfolders:
+    ``protein`` and ``water``. If an edge, it creates 4 subfolders: ``stateA_protein``,
+    ``stateA_water``, ``stateB_protein``, ``stateB_water``.
 
     In each subfolder, the ``.tpr`` file necessary to run the NPT equilibrium phase is
     created starting from the equilibrated structures in ``EQ_NVT_SUBDIR_NAME``.
@@ -710,39 +746,17 @@ def create_eq_input_files(edge_dir_path):
 
     Parameters
     ----------
-    edge_dir_path : str
-        The path where to save the input files for the edge
-        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f').
+    system_dir_path : str
+        The path where to save the input files
+        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
 
     """
-    # Save the results of the equilibration in folder "eq".
-    topology_dir_path = os.path.join(edge_dir_path, TOPOLOGY_SUBDIR_NAME)
-    edge_eq_nvt_dir_path = os.path.join(edge_dir_path, EQ_NVT_SUBDIR_NAME)
-    edge_eq_dir_path = os.path.join(edge_dir_path, EQ_SUBDIR_NAME)
-
-    for prefix, mdp_file_name in zip(
-            ['stateA', 'stateB'],
-            ['eq_l0.mdp', 'eq_l1.mdp']
-    ):
-        for suffix, top_file_name in zip(
-                ['_protein', '_water'],
-                ['topol_amber.top', 'topol_water.top']
-        ):
-            eq_subdir_name = prefix + suffix
-            setup_subdir_name = 'stateA' + suffix
-
-            # Create output directory.
-            os.makedirs(os.path.join(edge_eq_dir_path, eq_subdir_name), exist_ok=True)
-
-            # Run grompp
-            grompp(
-                structure_file_path=os.path.join(edge_eq_nvt_dir_path, setup_subdir_name, 'eqnvtout.gro'),
-                mdp_file_path=os.path.join('mdp', mdp_file_name),
-                topology_file_path=os.path.join(topology_dir_path, top_file_name),
-                output_trp_file_path=os.path.join(edge_eq_dir_path, eq_subdir_name, 'eq.tpr'),
-                maxwarn=1,
-                log_file_name='eq.log'
-            )
+    _create_input_files(
+        mdp_prefix='eq',
+        out_dir_path=os.path.join(system_dir_path, EQ_SUBDIR_NAME),
+        in_dir_path=os.path.join(system_dir_path, EQ_NVT_SUBDIR_NAME),
+        in_structure_file_name='eqnvtout.gro',
+    )
 
 
 def create_ti_input_files(edge_dir_path):
@@ -872,10 +886,90 @@ def _run_sbatch(sbatch_script_file_path, sbatch_options=None, log_file_name=None
     )
 
 
-def sbatch_eq(edge_dir_path):
+def _iter_sbatch_states(simulation_dir_path, sbatch_script_name):
+    """Shared logic to launch simulations.
+
+    Parameters
+    ----------
+    simulation_dir_path : str
+        E.g., 'p38/calculations/edge_p38a_2g_p38a_2f/min', '*/lig_p38a_2g/min'
+
+    """
+    # Path to various directories.
+    system_dir_path = os.path.dirname(simulation_dir_path)
+    slurm_template_file_path = os.path.join(SCRIPT_DIR_PATH, SLURM_TEMPLATE_DIR_NAME, sbatch_script_name)
+
+    # Configure edge or endpoint.
+    system_name = os.path.basename(os.path.normpath(system_dir_path))
+    is_edge = system_name.startswith('edge_')
+    if is_edge:
+        state_prefixes = ['stateA_', 'stateB_']
+    else:
+        state_prefixes = ['']
+
+    # Run all phases.
+    for state in state_prefixes:
+        for phase in ['protein', 'water']:
+            phase_dir_path = os.path.join(simulation_dir_path, state+phase)
+            slurm_script_file_path = os.path.join(phase_dir_path, sbatch_script_name)
+
+            # Copy sbatch script to output folders.
+            shutil.copyfile(slurm_template_file_path, slurm_script_file_path)
+
+            if phase == 'water':
+                sbatch_options = {'--export': 'ALL', **SBATCH_WATER_OPTS}
+            else:
+                sbatch_options = {'--export': 'ALL', **SBATCH_PROTEIN_OPTS}
+
+            yield slurm_script_file_path, sbatch_options
+
+
+def sbatch_min(system_dir_path):
+    """Run the minimization for all phases.
+
+    This copies the 'em-slurm.sh' SLURM script from the ``slurm_templates/``
+    directory and invoke ``sbatch`` through the command line to start the
+    calculations for all phases.
+
+    Parameters
+    ----------
+    system_dir_path : str
+        The path where to save the input files for the syste
+        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
+
+    """
+    for sbatch_script_file_path, sbatch_options in _iter_sbatch_states(
+        simulation_dir_path=os.path.join(system_dir_path, MIN_SUBDIR_NAME),
+        sbatch_script_name='em-slurm.sh',
+    ):
+        _run_sbatch(sbatch_script_file_path, sbatch_options)
+
+
+def sbatch_eq_nvt(system_dir_path):
+    """Run the NVT equilibration for all phases.
+
+    This copies the 'eq_nvt-slurm.sh' SLURM script from the ``slurm_templates/``
+    directory and invoke ``sbatch`` through the command line to start the
+    calculations for all phases.
+
+    Parameters
+    ----------
+    system_dir_path : str
+        The path where to save the input files for the syste
+        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
+
+    """
+    for sbatch_script_file_path, sbatch_options in _iter_sbatch_states(
+        simulation_dir_path=os.path.join(system_dir_path, EQ_NVT_SUBDIR_NAME),
+        sbatch_script_name='eq_nvt-slurm.sh',
+    ):
+        _run_sbatch(sbatch_script_file_path, sbatch_options)
+
+
+def sbatch_eq(system_dir_path):
     """Create a copy of the SLURM script that runs the equilibrium phase and execute sbatch for all repeats.
 
-    This copies the 'eq-jureca.sh' SLURM script from the ``slurm_templates/``
+    This copies the 'eq-slurm.sh' SLURM script from the ``slurm_templates/``
     directory, creates ``N_REPEATS`` subfolders called ``repeat-X`` (where X is
     the index of the repeat) inside the phase directory (e.g., ``stateA_protein/``)
     and invoke ``sbatch`` through the command line to start all the repeat
@@ -883,47 +977,34 @@ def sbatch_eq(edge_dir_path):
 
     Parameters
     ----------
-    edge_dir_path : str
-        The path where to save the input files for the edge
-        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f').
+    system_dir_path : str
+        The path where to save the input files
+        (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
 
     """
-    SBATCH_SCRIPT_NAME = 'eq-jureca.sh'
+    for sbatch_eq_script_file_path, sbatch_options in _iter_sbatch_states(
+        simulation_dir_path=os.path.join(system_dir_path, EQ_SUBDIR_NAME),
+        sbatch_script_name='eq-slurm.sh',
+    ):
+        phase_dir_path = os.path.dirname(sbatch_eq_script_file_path)
+        for repeat_idx in range(N_REPEATS):
+            # Create repeat directory.
+            repeat_dir_name = 'repeat-' + str(repeat_idx)
+            os.makedirs(os.path.join(phase_dir_path, repeat_dir_name), exist_ok=True)
 
-    # Path to various directories.
-    edge_eq_subdir_path = os.path.join(edge_dir_path, EQ_SUBDIR_NAME)
-    original_sbatch_eq_script_file_path = os.path.join(SCRIPT_DIR_PATH, SLURM_TEMPLATE_DIR_NAME, SBATCH_SCRIPT_NAME)
+            # The batch file supports specifying the repeat subdirectory
+            # through an environment variable so that we don't need to
+            # copy the script in each repeat subdirectory.
+            sbatch_options['--export'] += ',REPEATDIR=' + str(repeat_dir_name)
 
-    for state in ['stateA_', 'stateB_']:
-        for phase in ['protein', 'water']:
-            phase_dir_path = os.path.join(edge_eq_subdir_path, state+phase)
-            sbatch_eq_script_file_path = os.path.join(phase_dir_path, SBATCH_SCRIPT_NAME)
-
-            # Copy sbatch script to output folders.
-            shutil.copyfile(original_sbatch_eq_script_file_path, sbatch_eq_script_file_path)
-
-            for repeat_idx in range(N_REPEATS):
-                # Create repeat directory.
-                repeat_dir_name = 'repeat-' + str(repeat_idx)
-                os.makedirs(os.path.join(phase_dir_path, repeat_dir_name), exist_ok=True)
-
-                # The batch file supports specifying the repeat subdirectory
-                # through an environment variable so that we don't need to
-                # copy the script in each repeat subdirectory.
-                export_opt = "ALL,REPEATDIR=" + str(repeat_dir_name)
-                if phase == 'water':
-                    sbatch_options = {'--export': export_opt, **SBATCH_WATER_OPTS}
-                else:
-                    sbatch_options = {'--export': export_opt, **SBATCH_PROTEIN_OPTS}
-
-                # Start the job.
-                _run_sbatch(sbatch_eq_script_file_path, sbatch_options)
+            # Start the job.
+            _run_sbatch(sbatch_eq_script_file_path, sbatch_options)
 
 
 def sbatch_ti(edge_dir_path):
     """Create a copy of the SLURM script that runs the nonequilibrium switching and execute sbatch for all repeats.
 
-    This copies the 'ti-jureca.sh' SLURM script from the ``slurm_templates/``
+    This copies the 'ti-slurm.sh' SLURM script from the ``slurm_templates/``
     directory into, e.g., ``TI_SUBDIR_NAME/stateA_protein``. Then it invokes
     ``sbatch`` to start the nonequilibrium trajectories for all repeats and
     starting configuration.
@@ -935,44 +1016,32 @@ def sbatch_ti(edge_dir_path):
         (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f').
 
     """
-    SBATCH_SCRIPT_NAME = 'ti-jureca.sh'
+    for sbatch_ti_script_file_path, sbatch_options in _iter_sbatch_states(
+        simulation_dir_path=os.path.join(edge_dir_path, TI_SUBDIR_NAME),
+        sbatch_script_name='ti-slurm.sh',
+    ):
+        phase_dir_path = os.path.dirname(sbatch_ti_script_file_path)
 
-    # Path to various directories.
-    edge_ti_subdir_path = os.path.join(edge_dir_path, TI_SUBDIR_NAME)
-    original_sbatch_ti_script_file_path = os.path.join(SCRIPT_DIR_PATH, SLURM_TEMPLATE_DIR_NAME, SBATCH_SCRIPT_NAME)
+        # Get the repeat directories. Order them so that we can
+        # match job arrays with the nonequilibrium switching.
+        ti_repeat_dir_paths = sorted(glob.glob(os.path.join(phase_dir_path, 'repeat-*')))
+        for ti_repeat_dir_path in ti_repeat_dir_paths:
+            repeat_dir_name = os.path.basename(os.path.normpath(ti_repeat_dir_path))
 
-    for state in ['stateA_', 'stateB_']:
-        for phase in ['water', 'protein']:
-            phase_dir_path = os.path.join(edge_ti_subdir_path, state+phase)
-            sbatch_ti_script_file_path = os.path.join(phase_dir_path, SBATCH_SCRIPT_NAME)
+            # Obtain all the starting frames directories and order them.
+            ti_repeat_frame_dir_paths = glob.glob(os.path.join(ti_repeat_dir_path, 'frame*'))
+            ti_repeat_frame_dir_paths.sort(key=lambda x: int(os.path.basename(os.path.normpath(x))[5:]))
 
-            # Copy sbatch script to output folders.
-            shutil.copyfile(original_sbatch_ti_script_file_path, sbatch_ti_script_file_path)
+            for ti_repeat_frame_dir_path in ti_repeat_frame_dir_paths:
+                frame_dir_name = os.path.basename(os.path.normpath(ti_repeat_frame_dir_path))
 
-            # Get the repeat directories. Order them so that we can
-            # match job arrays with the nonequilibrium switching.
-            ti_repeat_dir_paths = sorted(glob.glob(os.path.join(phase_dir_path, 'repeat-*')))
-            for ti_repeat_dir_path in ti_repeat_dir_paths:
-                repeat_dir_name = os.path.basename(os.path.normpath(ti_repeat_dir_path))
+                # The batch file supports specifying the repeat/frame subdirectory
+                # through an environment variable so that we don't need to
+                # copy the script in each repeat subdirectory.
+                sbatch_options['--export'] += ',REPEATDIR={},FRAMEDIR={}'.format(repeat_dir_name, frame_dir_name)
 
-                # Obtain all the starting frames directories and order them.
-                ti_repeat_frame_dir_paths = glob.glob(os.path.join(ti_repeat_dir_path, 'frame*'))
-                ti_repeat_frame_dir_paths.sort(key=lambda x: int(os.path.basename(os.path.normpath(x))[5:]))
-
-                for ti_repeat_frame_dir_path in ti_repeat_frame_dir_paths:
-                    frame_dir_name = os.path.basename(os.path.normpath(ti_repeat_frame_dir_path))
-
-                    # The batch file supports specifying the repeat/frame subdirectory
-                    # through an environment variable so that we don't need to
-                    # copy the script in each repeat subdirectory.
-                    export_opt = "ALL,REPEATDIR={},FRAMEDIR={}".format(repeat_dir_name, frame_dir_name)
-                    if phase == 'water':
-                        sbatch_options = {'--export': export_opt, **SBATCH_WATER_OPTS}
-                    else:
-                        sbatch_options = {'--export': export_opt, **SBATCH_PROTEIN_OPTS}
-
-                    # Start the job.
-                    _run_sbatch(sbatch_ti_script_file_path, sbatch_options)
+                # Start the job.
+                _run_sbatch(sbatch_ti_script_file_path, sbatch_options)
 
 
 # =============================================================================
@@ -980,7 +1049,7 @@ def sbatch_ti(edge_dir_path):
 # =============================================================================
 
 _setup_dispatch_table = {
-    'system': setup_edge,
+    'system': setup_system,
     'min': create_min_input_files,
     'eqnvt': create_eq_nvt_input_files,
     'eq': create_eq_input_files,
@@ -988,20 +1057,22 @@ _setup_dispatch_table = {
 }
 
 _sbatch_dispatch_table = {
+    'min': sbatch_min,
+    'eqnvt': sbatch_eq_nvt,
     'eq': sbatch_eq,
     'ti': sbatch_ti,
 }
 
-def main(program_name, phase='all'):
+
+def main(program_name, system_dir_name, phase='all'):
     """Execute one of the following programs: setup, min, eq, switch."""
-    edge_dir_path = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_p38a_2g_p38a_2f')
+    system_dir_path = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', system_dir_name)
 
     # Setup input files.
     if program_name == 'setup':
-        _setup_dispatch_table[phase](edge_dir_path=edge_dir_path)
+        _setup_dispatch_table[phase](system_dir_path=system_dir_path)
     elif program_name == 'sbatch':
-        _sbatch_dispatch_table[phase](edge_dir_path=edge_dir_path)
-
+        _sbatch_dispatch_table[phase](system_dir_path=system_dir_path)
 
 
 if __name__ == '__main__':
