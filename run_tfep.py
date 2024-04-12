@@ -1039,8 +1039,6 @@ def run_preprocess(edge, state, phase, output_dir_name='tfep', max_n_samples=500
     origin_atom_idx = atom_indices[0]
     axes_atom_indices = atom_indices[1:3]
 
-    # TODO: ADD CHECK THAT ORIGIN AND AXES ATOMS ARE NOT COLLINEAR
-
     # Select the conditioning protein atoms. The conditioning water atoms will be added later.
     conditioning_atom_indices = sorted(atom_indices[:last_atom_idx])
 
