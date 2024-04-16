@@ -26,14 +26,11 @@ source /p/usersoftware/ias-5/MODULES/JUWELS/mimic_15.03.2023+plumed-2.8.1.sh
 # You can use it with "sbatch --export=ALL,REPEATDIR='repeat-0' ...".
 # If REPEATDIR is not specified, use the current directory.
 if [ -z "${REPEATDIR}" ]; then
-    TRPDIR=""
     REPEATDIR="./"
-else
-    TRPDIR="../"
 fi
 
 # Run gromacs in the repeat directory.
 date
 cd ${REPEATDIR}
-srun --cpu-bind=threads --distribution=block:block:fcyclic gmx_mpi_d mdrun -s ${TRPDIR}eq.tpr -c eqout.gro -cpi state -pin on -v -ntomp ${SLURM_CPUS_PER_TASK}
+srun --cpu-bind=threads --distribution=block:block:fcyclic gmx_mpi_d mdrun -s eq.tpr -c eqout.gro -cpi state -pin on -v -ntomp ${SLURM_CPUS_PER_TASK}
 date

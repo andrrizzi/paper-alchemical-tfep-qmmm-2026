@@ -605,8 +605,7 @@ def setup_system(system_dir_path):
             log_file_name='ions.log'
         )
 
-
-def _create_input_files(
+def _iter_grompp_state_kwargs(
         mdp_prefix,  # e.g., "em" or "eq_nvt
         out_dir_path,  # e.g., "path/to/edge_p38a_2g_p38a_2f/min" or "path/to/lig_p38a_2g/min"
         in_dir_path,
@@ -641,23 +640,17 @@ def _create_input_files(
             os.makedirs(os.path.join(out_dir_path, out_subdir_name), exist_ok=True)
 
             # We performed a restrained minimization only for the protein.
-            structure_file_path = os.path.join(in_dir_path, setup_subdir_name, in_structure_file_name)
-
-            # The protein minimization is performed with positional restraints.
-            if mdp_prefix == 'em' and ('protein' in out_subdir_name):
-                restraint_positions_file_path = structure_file_path
-            else:
-                restraint_positions_file_path = None
-
-            grompp(
-                structure_file_path=structure_file_path,
+            grompp_kwargs = dict(
+                structure_file_path=os.path.join(in_dir_path, setup_subdir_name, in_structure_file_name),
                 mdp_file_path=os.path.join('mdp', mdp_file_name),
                 topology_file_path=os.path.join(topology_dir_path, top_file_name),
                 output_trp_file_path=os.path.join(out_dir_path, out_subdir_name, mdp_prefix+'.tpr'),
-                restraint_positions_file_path=restraint_positions_file_path,
                 maxwarn=1,
                 log_file_name=mdp_prefix+'.log'
             )
+
+            yield grompp_kwargs
+
 
 def create_min_input_files(system_dir_path):
     """Create the folder structure and the tpr files used for minimization.
@@ -685,12 +678,16 @@ def create_min_input_files(system_dir_path):
         (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
 
     """
-    _create_input_files(
+    for grompp_kwargs in _iter_grompp_state_kwargs(
         mdp_prefix='em',
         out_dir_path=os.path.join(system_dir_path, MIN_SUBDIR_NAME),
         in_dir_path=os.path.join(system_dir_path, SETUP_SUBDIR_NAME),
         in_structure_file_name='ions.pdb',
-    )
+    ):
+        # The protein minimization is performed with positional restraints.
+        if 'protein' in grompp_kwargs['output_trp_file_path']:
+            grompp_kwargs['restraint_positions_file_path'] = grompp_kwargs['structure_file_path']
+        grompp(**grompp_kwargs)
 
 
 def create_eq_nvt_input_files(system_dir_path):
@@ -718,12 +715,13 @@ def create_eq_nvt_input_files(system_dir_path):
         (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
 
     """
-    _create_input_files(
+    for grompp_kwargs in _iter_grompp_state_kwargs(
         mdp_prefix='eq_nvt',
         out_dir_path=os.path.join(system_dir_path, EQ_NVT_SUBDIR_NAME),
         in_dir_path=os.path.join(system_dir_path, MIN_SUBDIR_NAME),
         in_structure_file_name='emout.gro',
-    )
+    ):
+        grompp(**grompp_kwargs)
 
 
 def create_eq_input_files(system_dir_path):
@@ -738,11 +736,9 @@ def create_eq_input_files(system_dir_path):
     ``protein`` and ``water``. If an edge, it creates 4 subfolders: ``stateA_protein``,
     ``stateA_water``, ``stateB_protein``, ``stateB_water``.
 
-    In each subfolder, the ``.tpr`` file necessary to run the NPT equilibrium phase is
-    created starting from the equilibrated structures in ``EQ_NVT_SUBDIR_NAME``.
-
-    The TPR file is used to start several replicates of the equilibrium phase with
-    ``sbatch_eq()``.
+    In each subfolder, it creates ``N_REPEATS`` subdirectories called ``repeat-X``
+    holding the ``.tpr`` file necessary to run the NPT equilibrium phase starting
+    from the equilibrated structure in ``EQ_NVT_SUBDIR_NAME``.
 
     Parameters
     ----------
@@ -751,12 +747,24 @@ def create_eq_input_files(system_dir_path):
         (e.g., 'p38/calculations/edge_p38a_2g_p38a_2f', '*/lig_p38a_2g').
 
     """
-    _create_input_files(
+    for grompp_kwargs in _iter_grompp_state_kwargs(
         mdp_prefix='eq',
         out_dir_path=os.path.join(system_dir_path, EQ_SUBDIR_NAME),
         in_dir_path=os.path.join(system_dir_path, EQ_NVT_SUBDIR_NAME),
         in_structure_file_name='eqnvtout.gro',
-    )
+    ):
+        # e.g., system_dir_path/eq/protein
+        out_subdir_path = os.path.dirname(grompp_kwargs['output_trp_file_path'])
+
+        # Initialize files for all repeats.
+        for repeat_idx in range(N_REPEATS):
+            # Create repeat subdirectory.
+            repeat_dir_path = os.path.join(out_subdir_path, 'repeat-'+str(repeat_idx))
+            os.makedirs(repeat_dir_path, exist_ok=True)
+
+            # Save a separate tpr for each repeat since the random seed is set in the tpr file.
+            grompp_kwargs['output_trp_file_path'] = os.path.join(repeat_dir_path, 'eq.tpr')
+            grompp(**grompp_kwargs)
 
 
 def create_ti_input_files(edge_dir_path):
@@ -970,10 +978,8 @@ def sbatch_eq(system_dir_path):
     """Create a copy of the SLURM script that runs the equilibrium phase and execute sbatch for all repeats.
 
     This copies the 'eq-slurm.sh' SLURM script from the ``slurm_templates/``
-    directory, creates ``N_REPEATS`` subfolders called ``repeat-X`` (where X is
-    the index of the repeat) inside the phase directory (e.g., ``stateA_protein/``)
-    and invoke ``sbatch`` through the command line to start all the repeat
-    equilibrium calculations.
+    directory and invoke ``sbatch`` through the command line to start all the
+    ``N_REPEAT`` repeat equilibrium calculations.
 
     Parameters
     ----------
@@ -986,15 +992,11 @@ def sbatch_eq(system_dir_path):
         simulation_dir_path=os.path.join(system_dir_path, EQ_SUBDIR_NAME),
         sbatch_script_name='eq-slurm.sh',
     ):
-        phase_dir_path = os.path.dirname(sbatch_eq_script_file_path)
         for repeat_idx in range(N_REPEATS):
-            # Create repeat directory.
-            repeat_dir_name = 'repeat-' + str(repeat_idx)
-            os.makedirs(os.path.join(phase_dir_path, repeat_dir_name), exist_ok=True)
-
-            # The batch file supports specifying the repeat subdirectory
+            # The sbatch file supports specifying the repeat subdirectory
             # through an environment variable so that we don't need to
             # copy the script in each repeat subdirectory.
+            repeat_dir_name = 'repeat-' + str(repeat_idx)
             sbatch_options['--export'] += ',REPEATDIR=' + str(repeat_dir_name)
 
             # Start the job.
