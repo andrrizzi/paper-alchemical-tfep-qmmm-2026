@@ -9,15 +9,15 @@ Run TFEP on the alchemical calculations.
 
 Examples:
 
-    python run_tfep.py train --edge p38a_2g_p38a_2f --state A --phase protein --potential dft
+    python run_tfep.py train --ligand p38a_2g --phase protein --potential dft
 
 For debugging training
 
-    python run_tfep.py train --edge p38a_2g_p38a_2f --state A --phase protein --potential mock --debug
+    python run_tfep.py train --ligand p38a_2g --phase protein --potential mock --debug
 
 For computing (after training the free energy correction)
 
-    python run_tfep.py estimate --edge p38a_2g_p38a_2f --state A --phase protein
+    python run_tfep.py estimate --ligand p38a_2g --phase protein
 
 """
 
@@ -71,27 +71,23 @@ GMX = 'gmx_mpi_d'
 # Path to this script.
 SCRIPT_DIR_PATH = os.path.dirname(os.path.realpath(__file__))
 
-# Contain all MD and TFEP output for an edge.
-EDGE_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'edge_{edge}')
+# Contain all MD and TFEP output for a ligand.
+LIGAND_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'lig_{ligand}')
 
-# Include gromacs topology files for the edge.
-TOPOLOGY_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'topology')
+# Include gromacs topology files for the ligand.
+TOPOLOGY_DIR_PATH = os.path.join(LIGAND_DIR_PATH, 'topology')
 
-# Equilibrium MD data for a given edge, state, phase, and repeat.
-SIMULATION_DIR_PATH = os.path.join(EDGE_DIR_PATH, 'eq', 'state{state}_{phase}')
-SIMULATION_REPEATS_DIR_PATH = os.path.join(SIMULATION_DIR_PATH, 'repeat-{repeat_idx}')
+# Equilibrium MD data for a given ligand, phase, and repeat.
+SIMULATION_REPEATS_DIR_PATH = os.path.join(LIGAND_DIR_PATH, 'eq', '{phase}', 'repeat-{repeat_idx}')
 
 # Holds GROMACS mdp file (which are the same for all systems) used by MiMiC.
 MIMIC_MDP_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'mimic')
 
-# Holds the CPMD input and index files for a given edge, state, and phase.
-MIMIC_INPUT_DIR_PATH = os.path.join(MIMIC_MDP_DIR_PATH, 'p38', 'edge_{edge}', 'state{state}_{phase}')
+# Holds the CPMD input and index files for a given ligand and phase.
+MIMIC_INPUT_DIR_PATH = os.path.join(MIMIC_MDP_DIR_PATH, 'p38', 'lig_{ligand}', '{phase}')
 
 # Root directory where the TFEP output is saved.
-ROOT_TFEP_OUTPUT_DIR_PATH = os.path.join(EDGE_DIR_PATH, '{output_dir_name}', 'state{state}_{phase}')
-
-# Folder containing some cached data.
-CACHE_DIR_PATH = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH, 'cache')
+ROOT_TFEP_OUTPUT_DIR_PATH = os.path.join(LIGAND_DIR_PATH, '{output_dir_name}', '{phase}')
 
 # Global unit registry.
 UNIT = pint.UnitRegistry()
@@ -145,14 +141,14 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
 # I/O UTILS
 # =============================================================================
 
-def read_reference_potentials(edge, state, phase):
+def read_reference_potentials(ligand, phase):
     """Read and return the reference potentials from disk."""
     ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
     # TODO: DOUBLE CHECK THIS. IT MIGHT BE DIFFERENT FOR PROTEIN AND WATER.
     gmx_energy_potential_idx = 11  # Index selecting "Potential" with gmx energy.
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
-    format_kwargs = dict(edge=edge, state=state, phase=phase)
+    format_kwargs = dict(ligand=ligand, phase=phase)
 
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
@@ -170,7 +166,7 @@ def read_reference_potentials(edge, state, phase):
 
             # echo 11 | gmx energy -f ener.edr -o ener.xvg
             echo_cmd = ["echo", str(gmx_energy_potential_idx)]
-            gmx_energy_cmd = ['gmx', 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
+            gmx_energy_cmd = [GMX, 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
             with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
                 with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
                     p2.communicate()
@@ -197,8 +193,7 @@ def match_waters(
         ref_oxygen_atom_indices,
         ref_oxygen_positions,
         ref_n_waters,
-        edge,
-        state,
+        ligand,
         phase
 ):
     import MDAnalysis.analysis.distances
@@ -210,12 +205,12 @@ def match_waters(
 
     # Load the frames that must be matched against the reference.
     universe = MDAnalysis.Universe(
-        os.path.join(SIMULATION_DIR_PATH.format(edge=edge, state=state, phase=phase), 'eq.tpr'),
+        os.path.join(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='0', ligand=ligand, phase=phase), 'eq.tpr'),
         os.path.join(repeat_dir_path, 'traj.trr')
     )
 
     oxygen_atom_indices = []
-    for frame_idx, ts in enumerate(universe.trajectory[0:10]):
+    for frame_idx, ts in enumerate(universe.trajectory):
         print(f'\rSolving water assignment problem for frame {frame_idx+1}/{len(universe.trajectory)}', end='')
 
         # If this is the reference frame, we already know the atom indices.
@@ -425,9 +420,9 @@ def configure_openmm_context(top_file_path, universe, mlmm):
         elif isinstance(force, openmm.NonbondedForce):
             force.setExceptionsUsePeriodicBoundaryConditions(True)
 
-    # Set treatments of the ligand atoms (except for dummy atoms).
+    # Set treatments of the ligand atoms.
     ligand_atoms = universe.select_atoms('resname MOL')
-    ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
+    ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms]
     if mlmm:
         # Create ML system.
         system = MLPotential('ani2x').createMixedSystem(top.topology, system, ligand_atom_indices)
@@ -546,11 +541,11 @@ def create_gmx_to_cpmd_atom_indices_map(
     Parameters
     ----------
     cpmd_input_file_path : str
-        Example: "mimic/p38/edge_p38a_2g_p38a_2f/stateA_protein/cpmd.inp".
+        Example: "mimic/p38/lig_p38a_2g/protein/cpmd.inp".
     gromacs_top_file_path : str
-        Example: "p38/calculations/edge_p38a_2g_p38a_2f/topology/topol_amber.top"
+        Example: "p38/calculations/lig_p38a_2g/topology/topol_amber.top"
     output_json_file_path : str
-        Example: "mimic/p38/edge_p38a_2g_p38a_2f/stateA_protein/gmx_to_cpmd_atom_indices.json"
+        Example: "mimic/p38/lig_p38a_2g/protein/gmx_to_cpmd_atom_indices.json"
 
     """
     import mimicpy
@@ -576,9 +571,6 @@ def create_gmx_to_cpmd_atom_indices_map(
 def fix_universe_elements(universe):
     """Fix the element names of the atoms in the universe."""
     special_types = {
-        'DUM_f': 'F',
-        'DUM_ha': 'H',
-        'DUM_hn': 'H',
         'amber99_338': 'Na',
         'amber99_333': 'Cl',
     }
@@ -589,6 +581,8 @@ def fix_universe_elements(universe):
         try:
             element = special_types[atom.type]
         except KeyError:
+            # Make sure the system doesn't have dummy atoms.
+            assert 'DUM' not in atom.type
             element = atom.type[0].upper()
         atom_elements.append(element)
     universe.del_TopologyAttr('element')
@@ -607,7 +601,7 @@ class TFEPMap(MixedMAFMap):
             coordinates_file_path: str | Sequence[str],
             batch_size: int,
             tfep_logger_dir_path: str,
-            cache_dir_path: str,
+            preprocess_file_path: str,
             dataloader_num_workers: int,
     ):
         """Constructor.
@@ -630,8 +624,8 @@ class TFEPMap(MixedMAFMap):
         tfep_logger_dir_path : str
             The path where to save TFEP-related information (potential energies,
             sample indices, etc.).
-        cache_dir_path : str
-            The path to the cache folder.
+        preprocess_file_path : str
+            The path where the preprocess analysis is saved.
         dataloader_num_workers : int
             Number of parallel ``DataLoader`` workers used to load batches from
             the disk.
@@ -649,7 +643,7 @@ class TFEPMap(MixedMAFMap):
             dataloader_kwargs = None
 
         # Read in conditioning, origin, axes, and water atom indices.
-        cached_atom_indices = np.load(os.path.join(cache_dir_path, 'atom_indices.npz'))
+        cached_atom_indices = np.load(preprocess_file_path)
 
         # Init.
         super().__init__(
@@ -694,12 +688,12 @@ class TFEPMap(MixedMAFMap):
             )
             # Find the ligand's atoms.
             ligand_atoms = self.dataset.universe.select_atoms('resname MOL')
-            ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms if not a.type.startswith('DUM')]
+            ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms]
             self._potential_energy_func.ligand_dof_indices = atom_to_flattened_indices(torch.tensor(ligand_atom_indices))
 
             # Convert element symbols to numbers for tblite.
             element_to_number = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'F': 9}
-            ligand_elements = [a.element.upper() for a in ligand_atoms if not a.type.startswith('DUM')]
+            ligand_elements = [a.element.upper() for a in ligand_atoms]
             numbers = np.array([element_to_number[x] for x in ligand_elements])
             self._potential_energy_func.qm.numbers = numbers
 
@@ -824,7 +818,7 @@ class TFEPMap(MixedMAFMap):
 # MAIN
 # =============================================================================
 
-def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug=False, seed=None):
+def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=False, seed=None):
     """Train the normalizing flow and saves all the single-point potential energies."""
     # Use double throughout since the NN is not the bottleneck in memory/speed.
     set_worker_default_dtype(worker=None)
@@ -834,7 +828,7 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
     use_gpu = (potential in {'ml', 'sqm'}) and torch.cuda.is_available()
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
-    format_kwargs = dict(edge=edge, state=state, phase=phase)
+    format_kwargs = dict(ligand=ligand, phase=phase)
 
     # Configure calculation depending on whether we are in debug mode or not.
     if not debug:
@@ -885,7 +879,7 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
 
     # All structure files should have the same topology information. We take that
     # of the NVT simulation. The coordinates are read from the trajectory files.
-    structure_file_path = os.path.join(EDGE_DIR_PATH, 'eq_nvt', 'state{state}_{phase}', 'eqnvtout.gro').format(**format_kwargs)
+    structure_file_path = os.path.join(LIGAND_DIR_PATH, 'eq_nvt', '{phase}', 'eqnvtout.gro').format(**format_kwargs)
 
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
@@ -937,11 +931,11 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
         tfep_map = TFEPMap(
             potential_energy_func=potential_energy_func,
             # Pass tpr file which also has information about bonds.
-            topology_file_path=os.path.join(SIMULATION_DIR_PATH.format(**format_kwargs), 'eq.tpr'),
+            topology_file_path=os.path.join(repeat_dir_paths[0], 'eq.tpr'),
             coordinates_file_path=trajectory_file_paths,
             batch_size=batch_size,
             tfep_logger_dir_path=os.path.join(root_output_dir_path, 'tfep_logs'),
-            cache_dir_path=CACHE_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs),
+            preprocess_file_path=os.path.join(root_output_dir_path, 'preprocess.npz'),
             dataloader_num_workers=1,
         )
 
@@ -949,7 +943,7 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
         checkpoint_callback = lightning.pytorch.callbacks.ModelCheckpoint(
             dirpath=root_output_dir_path,  # Where to save checkpoints.
             save_last=True,  # Always create file 'last.ckpt' symbolic link to actual checkpoint.
-            every_n_train_steps=10,  # Save checkpoint every 10 steps. (TODO: Check how long it takes to save a checkpoint)
+            every_n_train_steps=10,  # Save checkpoint every 10 steps.
             save_on_train_epoch_end=True,  # Save checkpoint at the end of an epoch.
         )
         trainer = lightning.Trainer(
@@ -972,12 +966,12 @@ def run_train(edge, state, phase, potential='dft', output_dir_name='tfep', debug
         shutil.rmtree(root_mimic_working_dir_path)
 
 
-def run_preprocess(edge, state, phase, output_dir_name='tfep', max_n_samples=5000):
+def run_preprocess(ligand, phase, output_dir_name='tfep', max_n_samples=5000):
     """Find matched waters and conditioning atoms."""
     import statistics
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
-    format_kwargs = dict(edge=edge, state=state, phase=phase)
+    format_kwargs = dict(ligand=ligand, phase=phase)
 
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
@@ -991,7 +985,7 @@ def run_preprocess(edge, state, phase, output_dir_name='tfep', max_n_samples=500
 
     # Create the universe.
     universe = MDAnalysis.Universe(
-        os.path.join(SIMULATION_DIR_PATH.format(**format_kwargs), 'eq.tpr'),
+        os.path.join(repeat_dir_paths[0], 'eq.tpr'),
         *trajectory_file_paths
     )
     fix_universe_elements(universe)
@@ -1108,10 +1102,10 @@ def run_preprocess(edge, state, phase, output_dir_name='tfep', max_n_samples=500
     )
 
 
-def run_estimate(edge, state, phase, output_dir_name='tfep'):
+def run_estimate(ligand, phase, output_dir_name='tfep'):
     """Compute the free energy."""
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
-    format_kwargs = dict(edge=edge, state=state, phase=phase)
+    format_kwargs = dict(ligand=ligand, phase=phase)
 
     # Read the data in the TFEP cache (DFT potentials).
     tfep_logger_dir_path = os.path.join(ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs), 'tfep_logs')
@@ -1119,13 +1113,13 @@ def run_estimate(edge, state, phase, output_dir_name='tfep'):
     data = tfep_logger.read_train_tensors(epoch_idx=0, remove_nans='potential')
 
     # Read the reference potentials from the GROMACS output files.
-    ref_potentials = read_reference_potentials(edge, state, phase)
+    ref_potentials = read_reference_potentials(ligand, phase)
 
     # Filter out the reference potentials that have not been computed.
     ref_potentials = ref_potentials[data['trajectory_sample_index']]
 
     # Potentials and log_det_Js in the tfep cache are stored in in units of kT
-    # while energies in GROMACS are store in kJ/mol.
+    # while energies in GROMACS are stored in kJ/mol.
     kT = KT.to(UNIT.kJ/UNIT.mol).magnitude
     target_potentials = data['potential'] * kT
     mapped_potentials = target_potentials - data['log_det_J'] * kT
@@ -1163,7 +1157,8 @@ def run_estimate(edge, state, phase, output_dir_name='tfep'):
     }
 
     # Bootstrap.
-    result['bootstrap_sample_size'] = [10, 20, 50, 100, 200, 500, 1000, len(work)]
+    # result['bootstrap_sample_size'] = [10, 20, 50, 100, 200, 500, 1000, len(work)]
+    result['bootstrap_sample_size'] = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 20000, 25000, 30000, 35000, 40000, len(work)]
     result['df']['bootstrap'] = tfep.analysis.bootstrap(
         data=work,
         statistic=fep_estimator,
@@ -1211,10 +1206,8 @@ if __name__ == '__main__':
 
     # Parent parsers for shared arguments.
     parent_parser = argparse.ArgumentParser(add_help=False)
-    parent_parser.add_argument('--edge', type=str, dest='edge',
-                        help='The name of the edge (e.g., "p38a_2g_p38a_2f".')
-    parent_parser.add_argument('--state', type=str, dest='state',
-                        help='The alchemical state to reweight (i.e., "A" or "B").')
+    parent_parser.add_argument('--ligand', type=str, dest='ligand',
+                        help='The name of the ligand (e.g., "p38a_2g".')
     parent_parser.add_argument('--phase', type=str, dest='phase',
                         help='The phase to reweight (i.e., "protein" or "water")')
     parent_parser.add_argument('--seed', type=int, dest='seed',
