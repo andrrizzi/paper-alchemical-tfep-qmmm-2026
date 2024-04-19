@@ -186,66 +186,150 @@ def read_reference_potentials(ligand, phase):
 # WATER MATCHING
 # =============================================================================
 
-def match_waters(
+def match_waters_oxygens(
         repeat_dir_path,
         ref_universe,
         ref_frame_idx,
-        ref_oxygen_atom_indices,
-        ref_oxygen_positions,
-        ref_n_waters,
-        ligand,
-        phase
+        ligand_scaffold_selection,
+        solvent_selection,
+        neighbor_distance_cutoff,  # Angstrom
+        protein_atom_indices,
 ):
+    """Solve the solvent atoms assignment problem and compute RMSD distance for a single trajectory.
+
+    The function assigns the solvent atoms in each frame against the reference
+    one after aligning the ligand's scaffold atoms.
+
+    Moreover, it computes the RMS distances between the environment and the ligand
+    atoms. These are used to select the origin and axes atoms of the relative
+    frame of reference.
+
+    Returns
+    -------
+    matched_solvent_atom_indices : np.ndarray
+        Shape ``(n_frames, n_water_oxygens)``. ``matched_solvent_atom_indices[i][j]`` is
+        the index of the water's oxygen atom assigned for the ``i``-th frame to
+        the ``j``-th reference water's oxygen atom.
+    assigned_solvent_atoms_rmsd : np.ndarray
+        Shape ``(n_frames,)``. The root mean squared deviations between the water's
+        oxygen against the reference frame.
+    environment_ligand_distances : np.ndarray
+        Shape ``(n_frames, n_environment_atoms, n_ligand_atoms)``. All-to-all distances
+        between the environment (protein + assigned solvent atoms) and the ligand's
+        scaffold atoms.
+
+    """
     import MDAnalysis.analysis.distances
     import scipy.optimize
 
-    # Make sure the reference universe is set to the reference frame.
-    # This is important for alignto to work correctly.
-    ref_universe[ref_frame_idx]
+    # Selection of full ligand rather than only the scaffold (which is used for alignment).
+    ligand_selection = f'same resid as ({ligand_scaffold_selection})'
 
-    # Load the frames that must be matched against the reference.
-    universe = MDAnalysis.Universe(
-        os.path.join(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='0', ligand=ligand, phase=phase), 'eq.tpr'),
+    # Restrict the solvent to the ligand's neighbors.
+    neighbor_solvent_selection = solvent_selection + ' and around {cutoff} group ligand'
+
+    # MDAnalysis.analysis.distances.distance_array supports PBC, but because we
+    # need to compute distances between matched atoms in different NPT frames,
+    # they have different box sizes. To avoid problems, we translate the ligand
+    # and neighbor solvent molecules of the reference to the center of the box.
+    # The matched frames will be translated during the alignment the ligands so
+    # the neighbor waters will always be far from the box sides.
+    ref_ligand_atom_group = ref_universe.select_atoms(ligand_selection)
+    ref_neighbor_solvent_atom_group = ref_universe.select_atoms(
+        neighbor_solvent_selection.format(cutoff=neighbor_distance_cutoff),
+        ligand=ref_ligand_atom_group,
+    )
+    ref_universe.trajectory.add_transformations(
+        MDAnalysis.transformations.unwrap(ref_ligand_atom_group),
+        # wrap=True is not the same as transformations.wrap(). It just SHIFTs the
+        # ligand to the primary cell before computing the centroid.
+        MDAnalysis.transformations.center_in_box(ref_ligand_atom_group, wrap=True),
+        MDAnalysis.transformations.wrap(ref_neighbor_solvent_atom_group),
+    )
+
+    # This makes sure the reference universe is set to the reference frame.
+    # This is important for MDAnalysis.analysis.align.alignto to work correctly.
+    ref_ts = ref_universe.trajectory[ref_frame_idx]
+    ref_atoms_positions = ref_ts.positions[ref_neighbor_solvent_atom_group.ix]
+
+    # Load the frames that must be matched against the reference for this repeat.
+    matched_universe = MDAnalysis.Universe(
+        os.path.join(repeat_dir_path, 'eq.tpr'),
         os.path.join(repeat_dir_path, 'traj.trr')
     )
 
-    oxygen_atom_indices = []
-    for frame_idx, ts in enumerate(universe.trajectory):
-        print(f'\rSolving water assignment problem for frame {frame_idx+1}/{len(universe.trajectory)}', end='')
+    # We need to unwrap the ligand since it will be aligned to the reference.
+    matched_ligand_atom_group = matched_universe.select_atoms(ligand_selection)
+    matched_universe.trajectory.add_transformations(
+        MDAnalysis.transformations.unwrap(matched_ligand_atom_group))
 
-        # If this is the reference frame, we already know the atom indices.
-        if frame_idx == ref_frame_idx:
-            oxygen_atom_indices.append(ref_oxygen_atom_indices)
-            continue
+    # select_atoms() sorts the atoms by index so that we're sure they match those in ref_ligand_scaffold_atom_group
+    ref_ligand_scaffold_atom_group = ref_universe.select_atoms(ligand_scaffold_selection)
+    matched_ligand_scaffold_atom_group = matched_universe.select_atoms(ligand_scaffold_selection)
+
+    # Useful dimensions.
+    n_matched_frames = len(matched_universe.trajectory)
+    n_matched_atoms = len(ref_neighbor_solvent_atom_group)
+    n_env_atoms = len(protein_atom_indices) + n_matched_atoms
+    n_lig_atoms = len(matched_ligand_scaffold_atom_group)
+
+    # The distances between environment and ligand atoms.
+    environment_ligand_distances = np.empty((n_matched_frames, n_env_atoms, n_lig_atoms))
+
+    # The RMSD of the assigned oxygen atoms against the reference frame.
+    assigned_solvent_atoms_rmsd = np.empty((n_matched_frames,))
+
+    # Matched atom indices for each frame.
+    matched_solvent_atom_indices = np.empty((n_matched_frames, n_matched_atoms), dtype=int)
+
+    # Select the water oxygen atoms around the ligand. We take a larger buffer
+    # than what we used to select the reference so that there are at least as
+    # many neighbor atoms as in the reference. The updating=True means the selection
+    # is re-evaluated at each frame.
+    matched_neighbor_solvent_atom_group  = matched_universe.select_atoms(
+        neighbor_solvent_selection.format(cutoff=neighbor_distance_cutoff+2.),
+        ligand=matched_ligand_atom_group,
+        updating=True,
+    )
+
+    # Go through the entire trajectory.
+    for frame_idx, ts in enumerate(matched_universe.trajectory):
+        if (frame_idx+1) % 100 == 0:
+            print(f'\rSolving water assignment problem for frame {frame_idx+1}/{len(matched_universe.trajectory)}', end='')
+        assert len(matched_neighbor_solvent_atom_group) >= n_matched_atoms
 
         # Align the current frame to the reference structure. This modifies the
-        # positions of universe in place.
-        MDAnalysis.analysis.align.alignto(
-            universe, ref_universe,
-            select='(name C or name C1 or name C2 or name C3 or name C4 or name C5 or name C6 or name C7) and resname MOL'
-        )
-
-        # Select the water oxygen atoms around the ligand. We take a larger buffer
-        # than what we used to select the reference so that there are at least as
-        # many oxygens as in the reference.
-        oxygen_atom_group = universe.select_atoms('name OW and around 6 resname MOL')
-        assert len(oxygen_atom_group) >= ref_n_waters
+        # positions of matched_universe in place.
+        MDAnalysis.analysis.align.alignto(matched_ligand_scaffold_atom_group, ref_ligand_scaffold_atom_group)
 
         # Match the active oxygens against the reference ones.
-        if frame_idx != ref_frame_idx:
-            oxygen_distance_matrix = MDAnalysis.analysis.distances.distance_array(
-                ref_oxygen_positions, oxygen_atom_group.positions)
-            row_ind, col_ind = scipy.optimize.linear_sum_assignment(oxygen_distance_matrix)
+        oxygen_distance_matrix = MDAnalysis.analysis.distances.distance_array(
+            ref_atoms_positions,
+            matched_neighbor_solvent_atom_group.positions,
+            box=ref_ts.dimensions,
+        )
+        row_ind, col_ind = scipy.optimize.linear_sum_assignment(oxygen_distance_matrix)
 
         # Check that each atom is uniquely assigned.
         assert len(np.unique(row_ind)) == len(row_ind)
         assert len(np.unique(col_ind)) == len(col_ind)
 
         # Convert the matrix indices to atom indices
-        oxygen_atom_indices.append(oxygen_atom_group.ix[col_ind])
+        matched_solvent_atom_indices[frame_idx] = matched_neighbor_solvent_atom_group.ix[col_ind]
 
-    oxygen_atom_indices = np.array(oxygen_atom_indices)
-    return oxygen_atom_indices
+        # Compute solvent-solvent RMSD.
+        assigned_solvent_atoms_rmsd[frame_idx] = np.sqrt(np.mean(oxygen_distance_matrix[row_ind, col_ind]**2))
+
+        # Compute environment-ligand distances.
+        env_indices = np.concatenate([protein_atom_indices, matched_solvent_atom_indices[frame_idx]])
+        MDAnalysis.analysis.distances.distance_array(
+            ts.positions[env_indices],
+            ts.positions[matched_ligand_scaffold_atom_group.ix],
+            box=ts.dimensions,
+            result=environment_ligand_distances[frame_idx],
+        )
+
+    return matched_solvent_atom_indices, assigned_solvent_atoms_rmsd, environment_ligand_distances
 
 
 # =============================================================================
@@ -653,7 +737,8 @@ class TFEPMap(MixedMAFMap):
             temperature=TEMPERATURE,
             batch_size=batch_size,
             mapped_atoms=self.MAPPED_ATOMS_SELECTION,
-            conditioning_atoms=cached_atom_indices['conditioning_atom_indices'],
+            # Conditioning atoms must be sorted.
+            conditioning_atoms=np.sort(cached_atom_indices['environment_atom_indices']),
             origin_atom=cached_atom_indices['origin_atom_idx'],
             axes_atoms=cached_atom_indices['axes_atom_indices'],
             tfep_logger_dir_path=tfep_logger_dir_path,
@@ -663,10 +748,10 @@ class TFEPMap(MixedMAFMap):
         )
 
         # Store water atom indices to exchange.
-        self.register_buffer('ref_water_dof_indices', atom_to_flattened_indices(
-            torch.as_tensor(cached_atom_indices['ref_water_atom_indices'])))
-        self.register_buffer('water_dof_indices', atom_to_flattened_indices(
-            torch.as_tensor(cached_atom_indices['water_atom_indices'])))
+        self.register_buffer('ref_solvent_dof_indices', atom_to_flattened_indices(
+            torch.as_tensor(cached_atom_indices['ref_solvent_atom_indices'])))
+        self.register_buffer('solvent_dof_indices', atom_to_flattened_indices(
+            torch.as_tensor(cached_atom_indices['solvent_atom_indices'])))
 
     def setup(self, *args, **kwargs):
         super().setup(*args, **kwargs)
@@ -737,11 +822,11 @@ class TFEPMap(MixedMAFMap):
         # Shape (batch_size, 3*n_atoms).
         x = batch['positions']
         # Shape (batch_size, n_water_atoms).
-        batch_water_dof_indices = self.water_dof_indices[batch['trajectory_sample_index']]
+        batch_solvent_dof_indices = self.solvent_dof_indices[batch['trajectory_sample_index']]
 
         # Put the neighbor waters in the DOF indices mapped by the flow.
         x_copy = x.clone()
-        x_copy[:, self.ref_water_dof_indices] = torch.gather(x, dim=1, index=batch_water_dof_indices)
+        x_copy[:, self.ref_solvent_dof_indices] = torch.gather(x, dim=1, index=batch_solvent_dof_indices)
 
         # Forward.
         result = self._flow(x_copy)
@@ -754,9 +839,9 @@ class TFEPMap(MixedMAFMap):
             y, log_det_J, reg = result
 
         # Put back the mapped waters to their DOF indices.
-        y = torch.scatter(y, dim=1, index=batch_water_dof_indices, src=y[:, self.ref_water_dof_indices])
+        y = torch.scatter(y, dim=1, index=batch_solvent_dof_indices, src=y[:, self.ref_solvent_dof_indices])
         # Restore the original positions of the mapped DOF indices.
-        y[:, self.ref_water_dof_indices] = x[:, self.ref_water_dof_indices]
+        y[:, self.ref_solvent_dof_indices] = x[:, self.ref_solvent_dof_indices]
 
         # Compute potentials and loss.
         try:
@@ -966,8 +1051,21 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
         shutil.rmtree(root_mimic_working_dir_path)
 
 
-def run_preprocess(ligand, phase, output_dir_name='tfep', max_n_samples=5000):
-    """Find matched waters and conditioning atoms."""
+def run_preprocess(
+        ligand,
+        phase,
+        output_dir_name='tfep',
+        max_n_samples=5000,
+        stability_threshold=0.5,
+):
+    """Find matched waters and conditioning atoms.
+
+    Parameters
+    ----------
+    stability_threshold : float
+        Stability threshold to choose protein neighbor atoms.
+
+    """
     import statistics
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
@@ -976,7 +1074,6 @@ def run_preprocess(ligand, phase, output_dir_name='tfep', max_n_samples=5000):
     # Find all repeats and order them by repeat index.
     repeat_dir_paths = list(glob.glob(SIMULATION_REPEATS_DIR_PATH.format(repeat_idx='*', **format_kwargs)))
     repeat_dir_paths.sort(key=lambda x: int(x.split('-')[-1]))
-    n_repeats = len(repeat_dir_paths)
 
     # We aggregate the trajectories of all repeats.
     trajectory_file_paths = []
@@ -990,22 +1087,47 @@ def run_preprocess(ligand, phase, output_dir_name='tfep', max_n_samples=5000):
     )
     fix_universe_elements(universe)
 
-    # Get a distribution of number of waters around ligand.
-    max_n_samples = min(len(universe.trajectory), max_n_samples)
-    step = int(np.ceil(len(universe.trajectory) / max_n_samples))
-    neighbor_waters_counter = collections.Counter()  # Count number of frames for a given number of neighbor waters.
-    frame_indices = {}  # Map from number of neighbor waters to frame index.
+    # ---------------------------------------------------- #
+    # Step 1: Determine neighbor protein and solvent atoms #
+    # ---------------------------------------------------- #
+    # The neighbor protein and solvent atom enter the normalizing flow as conditioning
+    # (and in the future maybe also mapped) atoms. The protein atom neighbors are
+    # chosen as the heavy atoms found within 4 Angstrom of the ligand for at least
+    # 50% of the time. Solvent molecules exchange so we select only the number of
+    # atoms (chosen as the most commonly observed in the trajectory within 4 Angstrom)
+    # and a reference configuration that will be used to match the solvent molecules
+    # for all other frames (which is done at a later step in this function).
 
-    # Setup for counting heavy atoms
-    n_frames = 0
+    # TODO: EXTEND TO SOLVENT IONS AND WATER/PROTEIN HYDROGENS?
+    # For now we consider only water's oxygens.
+    solvent_selection = 'name OW'
+    neighbor_distance_cutoff = 4.  # Angstrom
+    neighbor_solvent_selection = f'{solvent_selection} and around {neighbor_distance_cutoff} resname MOL'
+
+    # Count number of frames for a given number of neighbor waters.
+    neighbor_waters_counter = collections.Counter()
+    frame_indices = {}  # Map number_of_neighbor_waters -> frame_index.
+
+    # We exclude the first frame of each repeat which is identical and might change the counting.
+    n_frames_per_repeat = len(universe.trajectory) // len(trajectory_file_paths)
+    first_repeat_frame_indices = {i*n_frames_per_repeat for i in range(len(trajectory_file_paths))}
+
+    # Counting the number of frames in which a given protein is withing 4A of the ligand.
     protein_atom_counter = collections.Counter()
 
+    # We determine the neighbor only based on max_n_samples frames to avoid reading
+    # the entire trajectory from disk.
+    max_n_samples = min(len(universe.trajectory), max_n_samples)
+    step = int(np.ceil(len(universe.trajectory) / max_n_samples))
+    n_frames = 0
     print('Number of water histogram:')
-    for frame_idx, _ in enumerate(universe.trajectory[::step]):
+    for frame_idx, _ in enumerate(universe.trajectory[1::step]):
+        if frame_idx in first_repeat_frame_indices:
+            continue
         n_frames += 1
 
         # Waters. Collect only water oxygens.
-        water_neighbor_4A_atom_group = universe.select_atoms('name OW and around 4 resname MOL')
+        water_neighbor_4A_atom_group = universe.select_atoms(neighbor_solvent_selection)
         n_waters = len(water_neighbor_4A_atom_group)
         neighbor_waters_counter[n_waters] += 1
         try:
@@ -1015,90 +1137,116 @@ def run_preprocess(ligand, phase, output_dir_name='tfep', max_n_samples=5000):
         print('\r', neighbor_waters_counter, end='')
 
         # Protein. Collect only heavy atoms from protein.
-        heavy_neighbor_4A_atom_group = universe.select_atoms('(around 4 resname MOL) and not (name H* or resname SOL)')
-        protein_atom_counter.update(heavy_neighbor_4A_atom_group.ix)
+        heavy_neighbor_4A_atom_group = universe.select_atoms(
+            f'(around {neighbor_distance_cutoff} resname MOL) and not (name H* or resname SOL)')
+        protein_atom_counter.update(heavy_neighbor_4A_atom_group.ix.tolist())
+    print('\r', neighbor_waters_counter, end='')
     print()
 
     # Select heavy atoms close to ligand for 50% of time.
-    atom_indices, atom_counts = zip(*protein_atom_counter.most_common())
-    atom_counts = np.array(atom_counts) / n_frames
-    stability_threshold = 0.50
-    last_atom_idx = np.searchsorted(-atom_counts, -stability_threshold)
+    protein_atom_indices, protein_atom_counts = zip(*protein_atom_counter.most_common())
+    protein_atom_counts = np.array(protein_atom_counts) / n_frames
+    last_atom_idx = np.searchsorted(-protein_atom_counts, -stability_threshold)
 
-    # We need at least three stable atoms to determine the origin and axes atoms.
-    if last_atom_idx < 2:
-        raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
-
-    # Select the three most stable atoms as reference atoms.
-    origin_atom_idx = atom_indices[0]
-    axes_atom_indices = atom_indices[1:3]
-
-    # Select the conditioning protein atoms. The conditioning water atoms will be added later.
-    conditioning_atom_indices = sorted(atom_indices[:last_atom_idx])
-
-    # Log the selected conditioning atom indices.
-    logger.info(f'Selected protein conditioning atoms: {conditioning_atom_indices}')
-    logger.info(f'Selected origin atom: {origin_atom_idx}')
-    logger.info(f'Selected axes atoms: {axes_atom_indices}')
-
-    # Print water statistics.
-    logger.info(f'Mean number of waters: {statistics.mean(neighbor_waters_counter)}')
-    logger.info(f'Median number of waters: {statistics.median(neighbor_waters_counter)}')
-    logger.info(f'Standard deviation: {statistics.stdev(neighbor_waters_counter)}')
+    # Select the conditioning protein atoms.
+    if last_atom_idx > 0:
+        assert phase == 'protein'
+    else:
+        assert phase == 'water'
+    protein_conditioning_atom_indices = np.array(protein_atom_indices[:last_atom_idx], dtype=int)
 
     # Select as reference frame a random structure with the number of waters we want.
     # We take the first frame with the most common number of waters.
     ref_n_waters = neighbor_waters_counter.most_common()[0][0]
     ref_frame_idx = frame_indices[ref_n_waters][0]
+
+    # Log the selected protein conditioning atom indices.
+    logger.info(f'Selected protein conditioning atoms: {protein_conditioning_atom_indices}')
+
+    # Print water statistics.
+    logger.info(f'Mean number of waters: {statistics.mean(neighbor_waters_counter)}')
+    logger.info(f'Median number of waters: {statistics.median(neighbor_waters_counter)}')
+    logger.info(f'Standard deviation: {statistics.stdev(neighbor_waters_counter)}')
     logger.info(f'Selected number of waters: {ref_n_waters}')
     logger.info(f'Reference frame idx: {ref_frame_idx}')
 
-    # Create a copy of the universe and set it to the reference frame.
-    ref_universe = universe.copy()
-    ref_universe.trajectory[ref_frame_idx]
+    # ---------------------------------------------------------------- #
+    # Step 2: Match solvent atoms and choose relative reference system #
+    # ---------------------------------------------------------------- #
+    # TODO: EXTEND TO SOLVENT IONS AND WATER HYDROGENS?
+    # Now we 1) match the solvent atoms of all frames to those of the reference
+    # and 2) pick among the conditioning atoms the origin and axes atoms that
+    # will determine the relative frame of reference. These are chosen to minimize
+    # the variation of distances (which are rototranslational invariant) to the
+    # ligand's scaffold.
 
     # Save the positions of the oxygen atoms in the reference frame.
-    ref_oxygen_atom_group = ref_universe.select_atoms('name OW and around 4 resname MOL')
-    ref_oxygen_positions = ref_oxygen_atom_group.positions
+    universe.trajectory[ref_frame_idx]
+    ref_oxygen_atom_group = universe.select_atoms(neighbor_solvent_selection)
     logger.info(f'Reference frame water oxygen indices: {ref_oxygen_atom_group.ix}')
 
     # Pass to match_waters all constant arguments.
     task = functools.partial(
-        match_waters,
-        ref_universe=ref_universe,
+        match_waters_oxygens,
+        ref_universe=universe,
         ref_frame_idx=ref_frame_idx,
-        ref_oxygen_atom_indices=ref_oxygen_atom_group.ix,
-        ref_oxygen_positions=ref_oxygen_positions,
-        ref_n_waters=ref_n_waters,
-        edge=edge,
-        state=state,
-        phase=phase,
+        ligand_scaffold_selection='(name C or name C1 or name C2 or name C3 or name C4 or name C5 or name C6 or name C7) and resname MOL',
+        solvent_selection=solvent_selection,
+        neighbor_distance_cutoff=neighbor_distance_cutoff,
+        protein_atom_indices=protein_conditioning_atom_indices,
     )
 
     # Process repeats in parallel.
+    n_repeats = len(repeat_dir_paths)
     mp_context = torch.multiprocessing.get_context('forkserver')
     process_indices = mp_context.Queue()
     for process_idx in range(n_repeats):
         process_indices.put(process_idx)
     with mp_context.Pool(n_repeats, initializer=set_global_srun_options, initargs=(process_indices,)) as pool:
-        oxygen_atom_indices = pool.map(task, repeat_dir_paths)
-        oxygen_atom_indices = np.concatenate(oxygen_atom_indices)
+        result = pool.map(task, repeat_dir_paths)
+    oxygen_atom_indices, assigned_oxygens_rmsd, environment_ligand_distances = zip(*result)
 
-    # TODO: Match the hydrogens for each water molecule.
+    # From tuple[np.ndarray] to np.ndarray.
+    oxygen_atom_indices = np.concatenate(oxygen_atom_indices)
+    assigned_oxygens_rmsd = np.concatenate(assigned_oxygens_rmsd)
+    environment_ligand_distances = np.concatenate(environment_ligand_distances)
 
     # As conditioning atoms we take both stable protein and surrounding water atoms.
-    conditioning_atom_indices = sorted(conditioning_atom_indices + ref_oxygen_atom_group.ix.tolist())
+    environment_atom_indices = np.concatenate([protein_conditioning_atom_indices, ref_oxygen_atom_group.ix])
+
+    # Shape (n_environment_atoms,). Variance is across frames. Mean across ligand atoms.
+    distances_std = environment_ligand_distances.std(axis=0)
+    distances_mean_std = distances_std.mean(axis=-1)
+    distances_mean_std_order = np.argsort(distances_mean_std)
+
+    # To print the statistics on the assigned atoms RMSDs, remove the reference frame.
+    assigned_oxygens_rmsd_noref = np.concatenate([assigned_oxygens_rmsd[:ref_frame_idx],
+                                                  assigned_oxygens_rmsd[ref_frame_idx+1:]])
+    logger.info(f'min/max mean/std assigned water rmsd: {np.min(assigned_oxygens_rmsd_noref)}/{np.max(assigned_oxygens_rmsd_noref)} {np.mean(assigned_oxygens_rmsd_noref)}/{np.std(assigned_oxygens_rmsd_noref)}')
+    logger.info(f'min/max mean/std environment-ligand distance std: {np.min(distances_std)}/{np.max(distances_std)} {np.mean(distances_std)}/{np.std(distances_std)}')
+
+    # We need at least three stable atoms to determine the origin and axes atoms.
+    if len(distances_mean_std_order) < 3:
+        raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
+
+    # Select the three most stable atoms as reference atoms.
+    origin_atom_idx = environment_atom_indices[distances_mean_std_order[0]]
+    axes_atom_indices = environment_atom_indices[distances_mean_std_order[1:3]]
+    logger.info(f'Selected origin atom: {origin_atom_idx}')
+    logger.info(f'Selected axes atoms: {axes_atom_indices}')
 
     # Save everything.
-    cache_dir_path = CACHE_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
-    os.makedirs(cache_dir_path, exist_ok=True)
+    out_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
+    os.makedirs(out_dir_path, exist_ok=True)
     np.savez(
-        os.path.join(cache_dir_path, 'atom_indices.npz'),
-        conditioning_atom_indices=np.array(conditioning_atom_indices),
-        ref_water_atom_indices=ref_oxygen_atom_group.ix,
-        origin_atom_idx=np.array(origin_atom_idx),
-        axes_atom_indices=np.array(axes_atom_indices),
-        water_atom_indices=oxygen_atom_indices,
+        os.path.join(out_dir_path, 'preprocess.npz'),
+        environment_atom_indices=environment_atom_indices,
+        ref_solvent_atom_indices=ref_oxygen_atom_group.ix,
+        origin_atom_idx=origin_atom_idx,
+        axes_atom_indices=axes_atom_indices,
+        solvent_atom_indices=oxygen_atom_indices,
+        assigned_solvent_rmsd=assigned_oxygens_rmsd,
+        environment_ligand_distances_std=distances_std,
     )
 
 
