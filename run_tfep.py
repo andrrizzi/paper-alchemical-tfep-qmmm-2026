@@ -228,29 +228,26 @@ def match_waters_oxygens(
     # Restrict the solvent to the ligand's neighbors.
     neighbor_solvent_selection = solvent_selection + ' and around {cutoff} group ligand'
 
-    # MDAnalysis.analysis.distances.distance_array supports PBC, but because we
-    # need to compute distances between matched atoms in different NPT frames,
-    # they have different box sizes. To avoid problems, we translate the ligand
-    # and neighbor solvent molecules of the reference to the center of the box.
-    # The matched frames will be translated during the alignment the ligands so
-    # the neighbor waters will always be far from the box sides.
+    # MDAnalysis.analysis.distances.distance_array takes a "box" arguments but
+    # based on quick tests does not seem to support PBCs. To avoid problems, we
+    # translate the ligand and neighbor solvent molecules of the reference to
+    # the center of the box.
     ref_ligand_atom_group = ref_universe.select_atoms(ligand_selection)
     ref_neighbor_solvent_atom_group = ref_universe.select_atoms(
         neighbor_solvent_selection.format(cutoff=neighbor_distance_cutoff),
         ligand=ref_ligand_atom_group,
+        updating=True,
     )
     ref_universe.trajectory.add_transformations(
         MDAnalysis.transformations.unwrap(ref_ligand_atom_group),
-        # wrap=True is not the same as transformations.wrap(). It just SHIFTs the
-        # ligand to the primary cell before computing the centroid.
-        MDAnalysis.transformations.center_in_box(ref_ligand_atom_group, wrap=True),
+        MDAnalysis.transformations.center_in_box(ref_ligand_atom_group),
         MDAnalysis.transformations.wrap(ref_neighbor_solvent_atom_group),
     )
 
     # This makes sure the reference universe is set to the reference frame.
-    # This is important for MDAnalysis.analysis.align.alignto to work correctly.
+    # This should not change throughout the function and is important for
+    # MDAnalysis.analysis.align.alignto to work correctly.
     ref_ts = ref_universe.trajectory[ref_frame_idx]
-    ref_atoms_positions = ref_ts.positions[ref_neighbor_solvent_atom_group.ix]
 
     # Load the frames that must be matched against the reference for this repeat.
     matched_universe = MDAnalysis.Universe(
@@ -258,12 +255,35 @@ def match_waters_oxygens(
         os.path.join(repeat_dir_path, 'traj.trr')
     )
 
-    # We need to unwrap the ligand since it will be aligned to the reference.
+    # Select the water oxygen atoms around the ligand and place them in the center
+    # of the box to compute the correct distances. We take a larger buffer than
+    # what we used to select the reference so that there are at least as many
+    # neighbor atoms as in the reference. The updating=True makes sure the selection
+    # is re-evaluated at each frame.
     matched_ligand_atom_group = matched_universe.select_atoms(ligand_selection)
+    matched_neighbor_solvent_atom_group = matched_universe.select_atoms(
+        neighbor_solvent_selection.format(cutoff=neighbor_distance_cutoff+2.),
+        ligand=matched_ligand_atom_group,
+        updating=True,
+    )
+    # We need to put also the protein close to the ligand to compute the
+    # environment-ligand distances used to select the reference atoms.
+    if len(protein_atom_indices) == 0:
+        matched_neighbor_atom_group = matched_neighbor_solvent_atom_group
+    else:
+        matched_neighbor_atom_group = matched_universe.select_atoms(
+            'index ' + ' '.join([str(i) for i in protein_atom_indices]) + ' or group neighbor_solvent',
+            neighbor_solvent=matched_neighbor_solvent_atom_group,
+            updating=True,
+        )
     matched_universe.trajectory.add_transformations(
-        MDAnalysis.transformations.unwrap(matched_ligand_atom_group))
+        MDAnalysis.transformations.unwrap(matched_ligand_atom_group),
+        MDAnalysis.transformations.center_in_box(matched_ligand_atom_group),
+        MDAnalysis.transformations.wrap(matched_neighbor_atom_group),
+    )
 
-    # select_atoms() sorts the atoms by index so that we're sure they match those in ref_ligand_scaffold_atom_group
+    # select_atoms() sorts the atoms by index so that we're sure they match those
+    # in ref_ligand_scaffold_atom_group during the alignment.
     ref_ligand_scaffold_atom_group = ref_universe.select_atoms(ligand_scaffold_selection)
     matched_ligand_scaffold_atom_group = matched_universe.select_atoms(ligand_scaffold_selection)
 
@@ -282,16 +302,6 @@ def match_waters_oxygens(
     # Matched atom indices for each frame.
     matched_solvent_atom_indices = np.empty((n_matched_frames, n_matched_atoms), dtype=int)
 
-    # Select the water oxygen atoms around the ligand. We take a larger buffer
-    # than what we used to select the reference so that there are at least as
-    # many neighbor atoms as in the reference. The updating=True means the selection
-    # is re-evaluated at each frame.
-    matched_neighbor_solvent_atom_group  = matched_universe.select_atoms(
-        neighbor_solvent_selection.format(cutoff=neighbor_distance_cutoff+2.),
-        ligand=matched_ligand_atom_group,
-        updating=True,
-    )
-
     # Go through the entire trajectory.
     for frame_idx, ts in enumerate(matched_universe.trajectory):
         if (frame_idx+1) % 100 == 0:
@@ -304,7 +314,7 @@ def match_waters_oxygens(
 
         # Match the active oxygens against the reference ones.
         oxygen_distance_matrix = MDAnalysis.analysis.distances.distance_array(
-            ref_atoms_positions,
+            ref_neighbor_solvent_atom_group.positions,
             matched_neighbor_solvent_atom_group.positions,
             box=ref_ts.dimensions,
         )
@@ -328,6 +338,7 @@ def match_waters_oxygens(
             box=ts.dimensions,
             result=environment_ligand_distances[frame_idx],
         )
+    print()
 
     return matched_solvent_atom_indices, assigned_solvent_atoms_rmsd, environment_ligand_distances
 
@@ -673,6 +684,45 @@ def fix_universe_elements(universe):
     universe.add_TopologyAttr('element', atom_elements)
 
 
+class PermutationFlow(torch.nn.Module):
+    """Wraps a flow and runs it with permuted atoms before restoring the correct order."""
+
+    def __init__(self, flow, ref_solvent_atom_indices, solvent_atom_indices, permute_back):
+        super().__init__()
+
+        self.flow = flow
+        self.permute_back = permute_back
+
+        # Store water atom indices to exchange.
+        self.register_buffer('ref_solvent_dof_indices', atom_to_flattened_indices(
+            torch.as_tensor(ref_solvent_atom_indices)))
+        self.register_buffer('solvent_dof_indices', atom_to_flattened_indices(
+            torch.as_tensor(solvent_atom_indices)))
+
+    def forward(self, x, trajectory_sample_index):
+        # Shape (batch_size, n_water_atoms).
+        batch_solvent_dof_indices = self.solvent_dof_indices[trajectory_sample_index]
+
+        # Put the neighbor waters in the DOF indices mapped by the flow.
+        x_copy = x.clone()
+        x_copy[:, self.ref_solvent_dof_indices] = torch.gather(x, dim=1, index=batch_solvent_dof_indices)
+
+        # Forward.
+        result = self.flow(x_copy)
+
+        # Check if we want only the partial result.
+        if not self.permute_back:
+            return result
+
+        # Put back the mapped waters to their DOF indices.
+        y = result[0]
+        y = torch.scatter(y, dim=1, index=batch_solvent_dof_indices, src=y[:, self.ref_solvent_dof_indices])
+        # Restore the original positions of the mapped DOF indices.
+        y[:, self.ref_solvent_dof_indices] = x[:, self.ref_solvent_dof_indices]
+
+        return y, *result[1:]
+
+
 class TFEPMap(MixedMAFMap):
     """Extend MixedMAFMap to automatically determine conditioning and origin/axes atoms."""
 
@@ -747,11 +797,24 @@ class TFEPMap(MixedMAFMap):
             n_maf_layers=6,
         )
 
-        # Store water atom indices to exchange.
-        self.register_buffer('ref_solvent_dof_indices', atom_to_flattened_indices(
-            torch.as_tensor(cached_atom_indices['ref_solvent_atom_indices'])))
-        self.register_buffer('solvent_dof_indices', atom_to_flattened_indices(
-            torch.as_tensor(cached_atom_indices['solvent_atom_indices'])))
+        # This is used to initialize the permutation flow in create_partial_flow().
+        self._ref_solvent_atom_indices = cached_atom_indices['ref_solvent_atom_indices']
+        self._solvent_atom_indices = cached_atom_indices['solvent_atom_indices']
+
+    def create_partial_flow(self, flow: torch.nn.Module, return_partial: bool = False) -> torch.nn.Module:
+        """Override TFEPMapBase.create_partial_flow()."""
+        flow = super().create_partial_flow(flow, return_partial)
+        flow = PermutationFlow(
+            flow=flow,
+            ref_solvent_atom_indices=self._ref_solvent_atom_indices,
+            solvent_atom_indices=self._solvent_atom_indices,
+            permute_back=not return_partial,
+        )
+        return flow
+
+    def forward(self, batch):
+        """Override TFEPMapBase.forward()."""
+        return self._flow(batch['positions'], batch['trajectory_sample_index'])
 
     def setup(self, *args, **kwargs):
         super().setup(*args, **kwargs)
@@ -785,6 +848,13 @@ class TFEPMap(MixedMAFMap):
     def create_universe(self):
         universe = super().create_universe()
         fix_universe_elements(universe)
+        ligand_atom_group = universe.select_atoms('resname MOL')
+        not_ligand_atom_group = universe.select_atoms('not resname MOL')
+        universe.trajectory.add_transformations(
+            MDAnalysis.transformations.unwrap(ligand_atom_group),
+            MDAnalysis.transformations.center_in_box(ligand_atom_group),
+            MDAnalysis.transformations.wrap(not_ligand_atom_group),
+        )
         return universe
 
     def create_dataset(self):
@@ -812,79 +882,6 @@ class TFEPMap(MixedMAFMap):
 
         logger.info('Found a total of ' + str(len(dataset)) + ' samples')
         return dataset
-
-    def training_step(self, batch, batch_idx):
-        """Lightning method.
-
-        Execute a training step.
-
-        """
-        # Shape (batch_size, 3*n_atoms).
-        x = batch['positions']
-        # Shape (batch_size, n_water_atoms).
-        batch_solvent_dof_indices = self.solvent_dof_indices[batch['trajectory_sample_index']]
-
-        # Put the neighbor waters in the DOF indices mapped by the flow.
-        x_copy = x.clone()
-        x_copy[:, self.ref_solvent_dof_indices] = torch.gather(x, dim=1, index=batch_solvent_dof_indices)
-
-        # Forward.
-        result = self._flow(x_copy)
-
-        # Continuous flows also return a regularization term.
-        try:
-            y, log_det_J = result
-            reg = None
-        except ValueError:
-            y, log_det_J, reg = result
-
-        # Put back the mapped waters to their DOF indices.
-        y = torch.scatter(y, dim=1, index=batch_solvent_dof_indices, src=y[:, self.ref_solvent_dof_indices])
-        # Restore the original positions of the mapped DOF indices.
-        y[:, self.ref_solvent_dof_indices] = x[:, self.ref_solvent_dof_indices]
-
-        # Compute potentials and loss.
-        try:
-            potential_y = self._potential_energy_func(y, batch['dimensions'])
-        except KeyError:
-            # There are no box vectors.
-            potential_y = self._potential_energy_func(y)
-
-        # Convert potentials to units of kT.
-        potential_y = potential_y / self._kT
-
-        # Convert bias to units of kT.
-        try:
-            log_weights = batch['log_weights']
-        except KeyError:  # Unbiased simulation.
-            try:
-                log_weights = batch['bias'] / self._kT
-            except KeyError:
-                log_weights = None
-
-        # Compute loss.
-        loss = self._loss_func(target_potentials=potential_y, log_det_J=log_det_J, log_weights=log_weights)
-
-        # Add regularization for continuous flows.
-        if reg is not None:
-            loss = loss + reg.mean()
-
-        # Log potentials.
-        self._tfep_logger.save_train_tensors(
-            tensors={
-                'dataset_sample_index': batch['dataset_sample_index'],
-                'trajectory_sample_index': batch['trajectory_sample_index'],
-                'potential': potential_y,
-                'log_det_J': log_det_J,
-            },
-            epoch_idx=self.trainer.current_epoch,
-            batch_idx=batch_idx,
-        )
-
-        # Log loss.
-        self.log('loss', loss)
-
-        return loss
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self._flow.parameters(), lr=0.0001)
@@ -1066,7 +1063,10 @@ def run_preprocess(
         Stability threshold to choose protein neighbor atoms.
 
     """
+    import itertools
     import statistics
+
+    import tfep.app.mixedmaf
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(ligand=ligand, phase=phase)
@@ -1170,16 +1170,11 @@ def run_preprocess(
     logger.info(f'Selected number of waters: {ref_n_waters}')
     logger.info(f'Reference frame idx: {ref_frame_idx}')
 
-    # ---------------------------------------------------------------- #
-    # Step 2: Match solvent atoms and choose relative reference system #
-    # ---------------------------------------------------------------- #
+    # --------------------------- #
+    # Step 2: Match solvent atoms #
+    # --------------------------- #
     # TODO: EXTEND TO SOLVENT IONS AND WATER HYDROGENS?
-    # Now we 1) match the solvent atoms of all frames to those of the reference
-    # and 2) pick among the conditioning atoms the origin and axes atoms that
-    # will determine the relative frame of reference. These are chosen to minimize
-    # the variation of distances (which are rototranslational invariant) to the
-    # ligand's scaffold.
-
+    # Now we match the solvent atoms of all frames to those of the reference.
     # Save the positions of the oxygen atoms in the reference frame.
     universe.trajectory[ref_frame_idx]
     ref_oxygen_atom_group = universe.select_atoms(neighbor_solvent_selection)
@@ -1225,13 +1220,53 @@ def run_preprocess(
     logger.info(f'min/max mean/std assigned water rmsd: {np.min(assigned_oxygens_rmsd_noref)}/{np.max(assigned_oxygens_rmsd_noref)} {np.mean(assigned_oxygens_rmsd_noref)}/{np.std(assigned_oxygens_rmsd_noref)}')
     logger.info(f'min/max mean/std environment-ligand distance std: {np.min(distances_std)}/{np.max(distances_std)} {np.mean(distances_std)}/{np.std(distances_std)}')
 
-    # We need at least three stable atoms to determine the origin and axes atoms.
-    if len(distances_mean_std_order) < 3:
-        raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
+    # --------------------------------------- #
+    # Step 3: Choose relative reference frame #
+    # --------------------------------------- #
+    # We select the origin and two axes atoms determining the relative frame of
+    # reference as the three non-collinear atoms that minimize the fluctuations
+    # of distances (which are rototranslational invariant) to the ligand's scaffold.
 
-    # Select the three most stable atoms as reference atoms.
-    origin_atom_idx = environment_atom_indices[distances_mean_std_order[0]]
-    axes_atom_indices = environment_atom_indices[distances_mean_std_order[1:3]]
+    # We consider a maximum number of atoms before giving up and throwing an error.
+    n_stable_atoms = min(10, len(distances_mean_std_order))
+    if n_stable_atoms < 3:
+        raise RuntimeError('Cannot find at least 3 stable conditioning atoms.')
+    most_stable_env_atom_indices = environment_atom_indices[distances_mean_std_order[:n_stable_atoms]]
+
+    # We need to go through the trajectory and store the positions of the most stable
+    # atoms. Make sure all the neighbor atoms are within the same PBC image before
+    # getting the positions.
+    ligand_atom_group = universe.select_atoms('resname MOL')
+    neighbor_selection_str = f'{solvent_selection} and around {neighbor_distance_cutoff+2} resname MOL'
+    neighbor_atom_group = universe.select_atoms(neighbor_selection_str, updating=True)
+    universe.trajectory.add_transformations(
+        MDAnalysis.transformations.unwrap(ligand_atom_group),
+        MDAnalysis.transformations.center_in_box(ligand_atom_group),
+        MDAnalysis.transformations.wrap(neighbor_atom_group),
+    )
+
+    # We still avoid the first frame since its identical for all repeats.
+    stable_atoms_positions = []
+    for frame_idx in range(1, len(universe.trajectory), step):
+        # We need to check collinearity after the solvent atoms have exchanged.
+        positions = universe.trajectory[frame_idx].positions
+        positions[ref_oxygen_atom_group.ix] = positions[oxygen_atom_indices[frame_idx]]
+        stable_atoms_positions.append(positions[most_stable_env_atom_indices])
+    stable_atoms_positions = torch.tensor(np.array(stable_atoms_positions))
+
+    # Select the most stable non-collinear combination.
+    for trial_indices in itertools.combinations(range(n_stable_atoms), 3):
+        # Check collinearity
+        if not tfep.app.mixedmaf.is_collinear(stable_atoms_positions[:, trial_indices]):
+            break
+    else:
+        # For loop ran through and could not find any triplet of non-collinear atoms.
+        raise RuntimeError('Cannot find 3 non-collinear atoms to determine the relative '
+                           f'frame of reference among the {n_stable_atoms} most stable')
+
+    # Select the three most stable atoms that are not collinear as reference atoms.
+    origin_atom_idx = most_stable_env_atom_indices[trial_indices[0]]
+    axes_atom_indices = most_stable_env_atom_indices[list(trial_indices[1:])]
     logger.info(f'Selected origin atom: {origin_atom_idx}')
     logger.info(f'Selected axes atoms: {axes_atom_indices}')
 
@@ -1241,6 +1276,7 @@ def run_preprocess(
     np.savez(
         os.path.join(out_dir_path, 'preprocess.npz'),
         environment_atom_indices=environment_atom_indices,
+        ref_solvent_frame_idx=ref_frame_idx,
         ref_solvent_atom_indices=ref_oxygen_atom_group.ix,
         origin_atom_idx=origin_atom_idx,
         axes_atom_indices=axes_atom_indices,
