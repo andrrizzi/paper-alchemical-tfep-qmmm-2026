@@ -62,6 +62,17 @@ SBATCH_PROTEIN_OPTS = {
     '--ntasks-per-node': 8,
 }
 
+# Number of expected solvent molecules for each system. We keep them constant
+# to enable the calculation of relative free energy differences between molecules
+# at the force field level with TBAR from the endpoint simulations (without dummy).
+N_SOLVENT_MOLS = {
+    'p38a': {
+        'protein': {'SOL': 35612, 'NaJ': 109, 'ClJ': 104},
+        'water': {'SOL': 2786, 'NaJ': 8, 'ClJ': 8},
+        'n_crystallographic_waters': 5,
+    },
+}
+
 
 # =============================================================================
 # UTILITY FUNCTIONS
@@ -351,7 +362,7 @@ def grompp(
     )
 
 
-def solvate(input_file_path, output_file_path, solvent, topology_file_path, log_file_name=None):
+def solvate(input_file_path, output_file_path, solvent, topology_file_path, max_n_waters=None, log_file_name=None):
     """Run the solvate gmx subprogram.
 
     By default, the function cds into the directory of the output file.
@@ -365,7 +376,7 @@ def solvate(input_file_path, output_file_path, solvent, topology_file_path, log_
     ...     input_file_path='stateA_water/box.pdb',
     ...     solvent='spc216.gro',
     ...     output_file_path='stateA_water/water.pdb',
-    ...     topology_file_path='top_water.top'
+    ...     topology_file_path='top_water.top',
     ... )
 
     See Also
@@ -379,7 +390,8 @@ def solvate(input_file_path, output_file_path, solvent, topology_file_path, log_
             'cp': input_file_path,
             'o': output_file_path,
             'cs': solvent,
-            'p': topology_file_path
+            'p': topology_file_path,
+            'maxsol': max_n_waters,
         },
         path_options=['cp', 'o', 'p'],
         working_dir_path_option='o',
@@ -459,15 +471,14 @@ def trjconv(
 def _create_topology_directory(topology_dir_path):
     """Create a temporary directory where all the topology files are stored in a single folder.
 
-    The protein and the ".top" files are shared for all edges so this
+    The protein itp files are shared for all edges so this
     functions copies those files in the temporary directory.
 
-    The path to the temporary directory is returned.
-
     """
+    file_names = ['topol_Protein_chain_A.itp', 'topol_Protein.itp', 'posre_Protein_chain_A.itp', 'posre_Protein.itp']
+
     # Check if we have already created it.
-    top_water_file_path = os.path.join(topology_dir_path, 'topol_water.top')
-    if os.path.isdir(top_water_file_path):
+    if os.path.isdir(os.path.join(topology_dir_path, file_names[-1])):
         return
 
     # Create the main directory.
@@ -475,13 +486,111 @@ def _create_topology_directory(topology_dir_path):
 
     # Copy the protein topology files.
     protein_dir_path = os.path.join(SCRIPT_DIR_PATH, 'p38', 'protein_amber')
-    for file_name in ['topol_Protein_chain_A.itp', 'topol_Protein.itp',
-                      'posre_Protein_chain_A.itp', 'posre_Protein.itp', 'topol_amber.top']:
+    for file_name in file_names:
         shutil.copyfile(os.path.join(protein_dir_path, file_name),
                         os.path.join(topology_dir_path, file_name))
 
-    # Copy the "top" file for the water phase.
-    shutil.copyfile(os.path.join(SCRIPT_DIR_PATH, 'topol_shared', 'topol_water.top'), top_water_file_path)
+
+def _setup_phase(
+        phase_subdir_path,  # e.g. "p38/calculations/lig_p38a_2g/setup/water"
+        ligand_pdb_path,  # e.g., "p38/ligands_gaff2/lig_p38a_2g/mol_gmx.pdb"
+        protein_dir_path,  # e.g., "p38/protein_amber"
+        topology_file_path,  # e.g., "p38/calculations/lig_p38a_2g/topology/topol_water.top"
+        mdp_file_path,
+        box_distance, # e.g., 1.5 (nanometer)
+        concentration,  # e.g., 0.15
+        max_n_waters,  # e.g., 100000
+):
+    """Create the setup files for a single phase (water or protein).
+
+    Return the total number of molecules for each compound, i.e. the [ molecules ]
+    section in the top file, as a dictionary.
+
+    """
+    # Create directory where to store the setup for the two phases of the calculation.
+    os.makedirs(phase_subdir_path, exist_ok=True)
+
+    # Place the ligand (and the protein) in a box.
+    if 'water' in phase_subdir_path:
+        editconf(
+            input_file_path=ligand_pdb_path,
+            output_file_path=os.path.join(phase_subdir_path, 'box.pdb'),
+            box_type='cubic',
+            distance=box_distance,
+            log_file_name='box.log'
+        )
+
+        solvent_group_idx = 4
+    else:
+        # Merge the protein with the ligand and the crystallographic water.
+        concatenate_pdbs(
+            os.path.join(phase_subdir_path, 'protein_ligand.pdb'),
+            os.path.join(protein_dir_path, 'protein.pdb'),
+            ligand_pdb_path,
+            os.path.join(protein_dir_path, 'water.pdb')
+        )
+        editconf(
+            input_file_path=os.path.join(phase_subdir_path, 'protein_ligand.pdb'),
+            output_file_path=os.path.join(phase_subdir_path, 'box.pdb'),
+            box_type='cubic',
+            distance=box_distance,
+            log_file_name='box.log'
+        )
+
+        solvent_group_idx = 15
+
+    # Solvate.
+    solvate(
+        input_file_path=os.path.join(phase_subdir_path, 'box.pdb'),
+        solvent='spc216.gro',
+        output_file_path=os.path.join(phase_subdir_path, 'water.pdb'),
+        topology_file_path=topology_file_path,
+        max_n_waters=max_n_waters,
+        log_file_name='water.log'
+    )
+
+    # Add ions. This requires creating a temporary tpr file with grompp.
+    grompp(
+        structure_file_path=os.path.join(phase_subdir_path, 'water.pdb'),
+        mdp_file_path=mdp_file_path,
+        topology_file_path=topology_file_path,
+        output_trp_file_path=os.path.join(phase_subdir_path, 'water.tpr'),
+        maxwarn=2,
+        log_file_name='ions.log'
+    )
+    genion(
+        tpr_file_path=os.path.join(phase_subdir_path, 'water.tpr'),
+        topology_file_path=topology_file_path,
+        output_structure_file_path=os.path.join(phase_subdir_path, 'ions.pdb'),
+        positive_ion_name='NaJ',
+        negative_ion_name='ClJ',
+        concentration=concentration,
+        neutralize=True,
+        solvent_group_idx=solvent_group_idx,
+        log_file_name='ions.log'
+    )
+
+    # Parse the final topology file.
+    with open(topology_file_path, 'r') as f:
+        lines = f.readlines()
+
+    # Skip until the [ molecules ] section.
+    for line_idx, line in enumerate(lines):
+        if line.strip().startswith('[ molecules ]'):
+            first_line_idx = line_idx + 2
+            break
+
+    # Parse molecules.
+    molecules = {}
+    for line in lines[first_line_idx:]:
+        line = line.strip().split()
+        if len(line) == 2:
+            mol_name, n_mols = line
+            try:
+                molecules[mol_name] += int(n_mols)
+            except KeyError:
+                molecules[mol_name] = int(n_mols)
+    return molecules
 
 
 def setup_system(system_dir_path):
@@ -516,6 +625,7 @@ def setup_system(system_dir_path):
     protein_dir_path = os.path.join(main_dir_path, 'protein_amber')
 
     system_name = os.path.basename(os.path.normpath(system_dir_path))  # e.g., "edge_p38a_2g_p38a_2f" or "lig_p38a_2g".
+    protein_name = system_name.split('_')[1]
     is_edge = system_name.startswith('edge_')
     if is_edge:
         ligand_dir_path = os.path.join(main_dir_path, 'transformations_gaff2', system_name)
@@ -537,73 +647,86 @@ def setup_system(system_dir_path):
     # Both topol_water.top and topol_amber.top expect a merged.itp file.
     shutil.copyfile(ligand_itp_path, os.path.join(topology_dir_path, 'merged.itp'))
 
-    # Create directories where to store the setup for the two phases of the calculation.
-    water_subdir_name = prefix_subdir + 'water'
-    protein_subdir_name = prefix_subdir + 'protein'
-    setup_subdir_names = [water_subdir_name, protein_subdir_name]
-    for setup_subdir_name in setup_subdir_names:
-        # Create subdirectory.
-        setup_subdir_path = os.path.join(system_setup_dir_path, setup_subdir_name)
-        os.makedirs(setup_subdir_path, exist_ok=True)
-
-    # Place the ligand in a box.
-    editconf(
-        input_file_path=ligand_pdb_path,
-        output_file_path=os.path.join(system_setup_dir_path, water_subdir_name, 'box.pdb'),
-        box_type='cubic',
-        distance=1.5,
-        log_file_name='box.log'
-    )
-
-    # Merge the protein with the ligand and the crystallographic water and place them in a box.
-    concatenate_pdbs(
-        os.path.join(system_setup_dir_path, protein_subdir_name, 'protein_ligand.pdb'),
-        os.path.join(protein_dir_path, 'protein.pdb'),
-        ligand_pdb_path,
-        os.path.join(protein_dir_path, 'water.pdb')
-    )
-    editconf(
-        input_file_path=os.path.join(system_setup_dir_path, protein_subdir_name, 'protein_ligand.pdb'),
-        output_file_path=os.path.join(system_setup_dir_path, protein_subdir_name, 'box.pdb'),
-        box_type='cubic',
-        distance=1.5,
-        log_file_name='box.log'
-    )
-
-    for setup_subdir_name, top_file_name, solvent_group_idx in zip(
-            setup_subdir_names,
-            ['topol_water.top', 'topol_amber.top'],
-            [4, 15]
+    # Setup!
+    for phase_name, top_file_name in zip(
+            ['water', 'protein'],
+            ['topol_water.top', 'topol_amber.top']
     ):
-        # Solvate.
-        solvate(
-            input_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'box.pdb'),
-            solvent='spc216.gro',
-            output_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'water.pdb'),
-            topology_file_path=os.path.join(topology_dir_path, top_file_name),
-            log_file_name='water.log'
-        )
+        phase_subdir_path = os.path.join(system_setup_dir_path, prefix_subdir + phase_name)
+        target_n_solvent_mols = N_SOLVENT_MOLS[protein_name][phase_name]
+        target_tot_n_solvent_mols = sum([n for n in target_n_solvent_mols.values()])
 
-        # Add ions. This requires creating a temporary tpr file with grompp.
-        grompp(
-            structure_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'water.pdb'),
-            mdp_file_path=mdp_path,
-            topology_file_path=os.path.join(topology_dir_path, top_file_name),
-            output_trp_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'water.tpr'),
-            maxwarn=2,
-            log_file_name='ions.log'
-        )
-        genion(
-            tpr_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'water.tpr'),
-            topology_file_path=os.path.join(topology_dir_path, top_file_name),
-            output_structure_file_path=os.path.join(system_setup_dir_path, setup_subdir_name, 'ions.pdb'),
-            positive_ion_name='NaJ',
-            negative_ion_name='ClJ',
-            concentration=0.15,
-            neutralize=True,
-            solvent_group_idx=solvent_group_idx,
-            log_file_name='ions.log'
-        )
+        # Where to find the main top file to copy in topology/.
+        if phase_name == 'water':
+            src_top_dir_path = os.path.join(SCRIPT_DIR_PATH, 'topol_shared')
+            max_n_waters = target_tot_n_solvent_mols
+        else:
+            src_top_dir_path = protein_dir_path
+            # Do not re-add crystallographic waters
+            max_n_waters = target_tot_n_solvent_mols - N_SOLVENT_MOLS[protein_name]['n_crystallographic_waters']
+
+        # Keep trying larger and larger boxes until we get the right number of solvent molecules.
+        max_n_attempts = 10
+        box_distance = 1.5
+        concentration = 0.15
+        for attempt_idx in range(max_n_attempts):
+            # Copy top file (to be modified).
+            shutil.copyfile(os.path.join(src_top_dir_path, top_file_name),
+                            os.path.join(topology_dir_path, top_file_name))
+
+            # Create a box.
+            molecules = _setup_phase(
+                phase_subdir_path=phase_subdir_path,
+                ligand_pdb_path=ligand_pdb_path,
+                protein_dir_path=protein_dir_path,
+                topology_file_path=os.path.join(topology_dir_path, top_file_name),
+                mdp_file_path=mdp_path,
+                box_distance=box_distance,  # nanometer
+                concentration=concentration,
+                max_n_waters=max_n_waters,
+            )
+
+            # We don't care about keeping the number of solvent molecules
+            # constant for standard alchemical calculations.
+            if is_edge:
+                break
+
+            # Check if we got the correct number of solvent atoms.
+            success = True
+            tot_n_solvent_mols = 0
+            for mol_name, n_mols in target_n_solvent_mols.items():
+                success &= molecules[mol_name] == n_mols
+                tot_n_solvent_mols += molecules[mol_name]
+            if success:
+                break
+
+            # If we don't have enough solvent molecules, increase the box. Otherwise
+            # it's the proportion between waters and ions that is incorrect so we play
+            # with the ion concentration.
+            assert tot_n_solvent_mols <= target_tot_n_solvent_mols
+            if tot_n_solvent_mols < target_tot_n_solvent_mols:
+                # Roughly, the number of solvent molecules (especially in water)
+                # should go with the cube of the distance.
+                side3 = (box_distance * 2)**3
+                new_side3 = side3 / tot_n_solvent_mols * target_tot_n_solvent_mols
+                box_distance = max(box_distance+0.002, new_side3**(1/3) / 2)
+            elif molecules['SOL'] > target_n_solvent_mols['SOL']:
+                # Increase ion concentration.
+                concentration += 0.002
+            else:
+                # Decrease ion concentration.
+                concentration -= 0.002
+
+            # Clean up directory and retry with larger box.
+            shutil.rmtree(phase_subdir_path)
+            for file_path in glob.glob(os.path.join(topology_dir_path, '*' + top_file_name + '*')):
+                os.remove(file_path)
+            print('Attempt', attempt_idx+1, 'failed for', phase_subdir_path,
+                  f'({molecules} solvent molecules instead of {target_n_solvent_mols}). '
+                  f'Retrying with box distance {box_distance} and concentration {concentration}')
+        else:
+            raise RuntimeError('Failed ' + str(max_n_attempts) + ' for ' + phase_subdir_path)
+
 
 def _iter_grompp_state_kwargs(
         mdp_prefix,  # e.g., "em" or "eq_nvt
