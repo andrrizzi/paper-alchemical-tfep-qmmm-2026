@@ -370,11 +370,20 @@ class SQMMMPotential(PotentialBase):
 
         self.register_buffer('ligand_dof_indices', None)  # Initialized in TFEPMap.setup()
 
+        # If no GPU is available, we parallelize over CPUs.
+        if torch.cuda.is_available():
+            openmm_parallelization_strategy = None
+        else:
+            openmm_parallelization_strategy = parallelization_strategy
+
         self.mm = OpenMMPotential(
-            openmm_context=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+            system=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+            platform=configure_openmm_platform(),
             positions_unit=positions_unit,
             energy_unit=energy_unit,
+            system_name='SQM',
             precompute_gradient=True,
+            parallelization_strategy=openmm_parallelization_strategy,
         )
         self.qm = TBLitePotential(
             method='GFN2-xTB',
@@ -474,7 +483,21 @@ def configure_mimic_potential(
     return potential_energy_func
 
 
-def configure_openmm_context(top_file_path, universe, mlmm):
+def configure_openmm_platform():
+    """Return and configure the OpenMM Platform."""
+    import openmm
+    if torch.cuda.is_available():
+        platform = openmm.Platform.getPlatformByName('CUDA')
+        platform.setPropertyDefaultValue('Precision', 'double')
+    else:
+        platform = openmm.Platform.getPlatformByName('CPU')
+        n_cpus_per_task = os.getenv('SLURM_CPUS_PER_TASK')
+        if n_cpus_per_task is not None:
+            platform.setPropertyDefaultValue('Threads', n_cpus_per_task)
+    return platform
+
+
+def configure_openmm_system(top_file_path, universe, mlmm):
     """Create the System with the ML/MM potential.
 
     If ML/MM is True, the ligand is represented using an ML potential. Otherwise,
@@ -582,21 +605,7 @@ def configure_openmm_context(top_file_path, universe, mlmm):
         for force_idx in reversed(force_indices_to_remove):
             system.removeForce(force_idx)
 
-    # Configure platform.
-    if torch.cuda.is_available():
-        platform = openmm.Platform.getPlatformByName('CUDA')
-        platform.setPropertyDefaultValue('Precision', 'double')
-    else:
-        platform = openmm.Platform.getPlatformByName('CPU')
-
-    # Create context.
-    context = openmm.Context(
-        system,
-        openmm.VerletIntegrator(1.0*openmm.unit.femtoseconds),
-        platform,
-    )
-
-    return context
+    return system
 
 
 # =============================================================================
@@ -822,15 +831,15 @@ class TFEPMap(MixedMAFMap):
         # Configure OpenMM potential.
         if isinstance(self._potential_energy_func, OpenMMPotential):
             # The OpenMM Context needs to be created on the device used.
-            self._potential_energy_func.openmm_context = configure_openmm_context(
-                self._potential_energy_func.openmm_context,  # This is now the path to the top file.
+            self._potential_energy_func.system = configure_openmm_system(
+                self._potential_energy_func.system,  # This is now the path to the top file.
                 self.dataset.universe,
                 mlmm=True,
             )
         elif isinstance(self._potential_energy_func, SQMMMPotential):
             # Create a new System for the full system minus the ligand.
-            self._potential_energy_func.mm.openmm_context = configure_openmm_context(
-                self._potential_energy_func.mm.openmm_context,  # This is now the path to the top file.
+            self._potential_energy_func.mm.system = configure_openmm_system(
+                self._potential_energy_func.mm.system,  # This is now the path to the top file.
                 self.dataset.universe,
                 mlmm=False,
             )
@@ -983,10 +992,14 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
         if potential == 'mock':
             potential_energy_func = MockPotential()
         elif potential == 'ml':
+            # This makes sense only on GPU at the moment, otherwise we need a parallelization strategy.
+            assert use_gpu
             potential_energy_func = OpenMMPotential(
-                openmm_context=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+                system=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
+                platform=configure_openmm_platform(),
                 positions_unit=UNIT.angstrom,
                 energy_unit=UNIT.kJ/UNIT.mole,
+                system_name='ML/MM',
                 precompute_gradient=True,
             )
         elif potential == 'sqm':
@@ -1350,6 +1363,7 @@ def run_estimate(ligand, phase, output_dir_name='tfep'):
         bootstrap_sample_size=result['bootstrap_sample_size'],
         take_first_only=True,
         batch=1000,
+        bayesian=True,
     )
 
 
