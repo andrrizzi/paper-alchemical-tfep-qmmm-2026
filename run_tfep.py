@@ -1238,7 +1238,12 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
         top_input_file_path = os.path.join(TOPOLOGY_DIR_PATH.format(**format_kwargs), 'topol_amber.top')
 
     # We create one parallel process responsible to launch a MiMiC process per node.
-    with create_parallelization_strategy(n_nodes, batch_size, serial=serial) as parallelization_strategy:
+    if potential == 'dft':
+        n_processes = n_nodes
+    else:
+        assert n_nodes == 1
+        n_processes = n_tasks
+    with create_parallelization_strategy(n_processes, batch_size, serial=serial) as parallelization_strategy:
         if potential == 'mock':
             potential_energy_func = MockPotential()
         elif potential == 'ml':
