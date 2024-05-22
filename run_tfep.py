@@ -637,7 +637,7 @@ class SQMMMPotential(PotentialBase):
             parallelization_strategy=openmm_parallelization_strategy,
         )
         self.qm = TBLitePotential(
-            method='GFN2-xTB',
+            method='GFN1-xTB',
             numbers=None,  # This is also initialized in TFEPMap.setup()
             positions_unit=positions_unit,
             energy_unit=energy_unit,
