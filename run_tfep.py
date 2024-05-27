@@ -144,8 +144,6 @@ def create_parallelization_strategy(n_nodes, batch_size, serial=False):
 def read_reference_potentials(ligand, phase):
     """Read and return the reference potentials from disk."""
     ref_energy_col_idx = 1  # Column of the XVG corresponding to the potential energy.
-    # TODO: DOUBLE CHECK THIS. IT MIGHT BE DIFFERENT FOR PROTEIN AND WATER.
-    gmx_energy_potential_idx = 11  # Index selecting "Potential" with gmx energy.
 
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(ligand=ligand, phase=phase)
@@ -165,7 +163,7 @@ def read_reference_potentials(ligand, phase):
             edr_file_path = os.path.join(repeat_dir_path, 'ener.edr')
 
             # echo 11 | gmx energy -f ener.edr -o ener.xvg
-            echo_cmd = ["echo", str(gmx_energy_potential_idx)]
+            echo_cmd = ["echo", "Potential"]
             gmx_energy_cmd = [GMX, 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
             with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
                 with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
