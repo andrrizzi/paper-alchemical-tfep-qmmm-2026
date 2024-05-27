@@ -1181,10 +1181,6 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
         # Whether MiMiC working directory is deleted at the end of execution.
         cleanup_mimic_working_dir = potential == 'dft'
 
-        # Type of profiling run by PyTorch Lightning.
-        # See https://lightning.ai/docs/pytorch/stable/tuning/profiler.html
-        profiler = None
-
         # Whether to run multiple instances of MiMiC to compute single-point
         # energies and forces serially or in parallel.
         serial = False if potential in {'dft', 'sqm'} else True
@@ -1194,7 +1190,6 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
         max_epochs = None
         max_steps = 1
         cleanup_mimic_working_dir = False
-        profiler = 'simple'
         serial = True
         output_dir_name = 'debug-'+output_dir_name
 
@@ -1304,7 +1299,7 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
             max_steps=max_steps,
             log_every_n_steps=1,  # Log at every training step.
             gradient_clip_val=2000,  # Clip gradients.
-            profiler=profiler,
+            profiler='simple',
             default_root_dir=root_output_dir_path,  # Where to save logs (if different from ModelCheckpoint).
         )
         trainer.fit(tfep_map, ckpt_path='last')
