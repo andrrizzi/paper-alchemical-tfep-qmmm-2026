@@ -9,7 +9,7 @@
 #SBATCH --job-name=em
 #SBATCH --output=em.%j.out
 
-#SBATCH --account=fluc-gs
+#SBATCH --account=mtfep2024
 
 
 # Environment.
@@ -19,7 +19,8 @@ export SRUN_CPUS_PER_TASK=${SLURM_CPUS_PER_TASK}
 
 
 # Load gromacs.
-source /p/usersoftware/ias-5/MODULES/JUWELS/mimic_15.03.2023+plumed-2.8.1.sh
+#source /p/usersoftware/ias-5/MODULES/JUWELS/mimic_15.03.2023+plumed-2.8.1.sh
+source /p/usersoftware/ias-5/MODULES/JURECA-DC/mimic_06.05.2023.sh
 
 
 # Run gromacs.

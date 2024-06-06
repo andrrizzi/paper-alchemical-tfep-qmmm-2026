@@ -51,15 +51,27 @@ TI_SUBDIR_NAME = 'ti'
 SLURM_TEMPLATE_DIR_NAME = 'slurm_templates'
 
 # Options for sbatch optimized for the water/protein phase on JUWELS.
+# SBATCH_WATER_OPTS = {
+#     '--nodes': 1,
+#     '--cpus-per-task': 24,
+#     '--ntasks-per-node': 2,
+# }
+# SBATCH_PROTEIN_OPTS = {
+#     '--nodes': 1,
+#     '--cpus-per-task': 6,
+#     '--ntasks-per-node': 8,
+# }
+
+# Options for sbatch optimized for the water/protein phase on JURECA.
 SBATCH_WATER_OPTS = {
     '--nodes': 1,
-    '--cpus-per-task': 24,
-    '--ntasks-per-node': 2,
+    '--cpus-per-task': 2,
+    '--ntasks-per-node': 64,
 }
 SBATCH_PROTEIN_OPTS = {
     '--nodes': 1,
-    '--cpus-per-task': 6,
-    '--ntasks-per-node': 8,
+    '--cpus-per-task': 4,
+    '--ntasks-per-node': 32,
 }
 
 # Number of expected solvent molecules for each system. We keep them constant

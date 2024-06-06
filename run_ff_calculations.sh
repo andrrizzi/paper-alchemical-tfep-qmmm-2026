@@ -1,6 +1,10 @@
 # Load gromacs.
-#source /p/usersoftware/ias-5/MODULES/JURECA-DC/gromacs-2020.4+plumed-2.6.2.sh
-source /p/usersoftware/ias-5/MODULES/JUWELS/mimic_15.03.2023+plumed-2.8.1.sh
+source /p/usersoftware/ias-5/MODULES/JURECA-DC/mimic_06.05.2023.sh
+#source /p/usersoftware/ias-5/MODULES/JUWELS/mimic_15.03.2023+plumed-2.8.1.sh
+deactivate
+eval "$(conda shell.bash hook)"
+source /p/project/covcovds/arizzi/PROGRAMS/miniforge3/etc/profile.d/mamba.sh
+mamba activate tfep
 
 
 LIGANDS=(3fln 2j 2v 2g 2z 2l 3fly 2k 2aa 3flz 2u 2q 2n 2ee 3flq 2p 2x 2y 2f 3fmk 3fmh 2gg 2h 2o 2t 2ff 2c 2r 2i 3flw 2m 2e 2bb 2s)
@@ -23,8 +27,8 @@ for lig in "${LIGANDS[@]}"; do
   #python run_ff_calculations.py sbatch ${SYSTEM_NAME} eqnvt
 
   # Equilibrium NPT.
-  #python run_ff_calculations.py setup ${SYSTEM_NAME} eq
-  #python run_ff_calculations.py sbatch ${SYSTEM_NAME} eq
+  python run_ff_calculations.py setup ${SYSTEM_NAME} eq
+  python run_ff_calculations.py sbatch ${SYSTEM_NAME} eq
 
   # Nonequilibrium switching.
   #python run_ff_calculations.py setup ${SYSTEM_NAME} ti
