@@ -1439,8 +1439,9 @@ def run_preprocess(
     matched_waters_rmsd = np.concatenate(matched_waters_rmsd)
     conditioning_ligand_distances = np.concatenate(conditioning_ligand_distances)
 
-    # Shape (n_environment_atoms,n_ligand_atoms). Variance is across frames.
+    # Shape (n_environment_atoms,n_ligand_atoms). Variance is across frames. Mean across ligand atoms.
     conditioning_ligand_distances_std = conditioning_ligand_distances.std(axis=0)
+    conditioning_ligand_distances_std_mean = conditioning_ligand_distances_std.mean(axis=-1)
 
     # To print the statistics on the assigned atoms RMSDs, remove the reference frame (which is always 0).
     matched_waters_rmsd_noref = np.concatenate([matched_waters_rmsd[:water_ref_frame_idx],
@@ -1456,7 +1457,7 @@ def run_preprocess(
     origin_atom_idx, axes_atom_indices = select_reference_frame_atoms(
         universe,
         atom_indices=conditioning_atom_indices,
-        atom_fluctuations=conditioning_ligand_distances_std.mean(axis=-1),  # Mean across ligand atoms.
+        atom_fluctuations=conditioning_ligand_distances_std_mean,
         ligand_selection=ligand_selection,
         solvent_selection=water_selection,
         neighbor_distance_cutoff=conditioning_distance_cutoff,
@@ -1490,7 +1491,7 @@ def run_preprocess(
     # Save everything.
     out_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
     os.makedirs(out_dir_path, exist_ok=True)
-    np.savez(
+    np.savez_compressed(
         os.path.join(out_dir_path, 'preprocess.npz'),
         mapped_atom_indices=mapped_atom_indices,
         conditioning_atom_indices=conditioning_atom_indices,
@@ -1500,7 +1501,7 @@ def run_preprocess(
         ref_solvent_atom_indices=ref_water_atom_indices,
         matched_solvent_atom_indices=matched_water_atom_indices,
         matched_solvent_rmsd=matched_waters_rmsd,
-        conditioning_ligand_distances_std=conditioning_ligand_distances_std,
+        conditioning_ligand_distances_std_mean=conditioning_ligand_distances_std_mean,
     )
 
 
