@@ -31,6 +31,7 @@ from collections.abc import Sequence
 import contextlib
 import functools
 import glob
+import itertools
 import json
 import os
 import shutil
@@ -50,9 +51,10 @@ import tfep.analysis
 import tfep.io
 import tfep.loss
 from tfep.potentials.base import PotentialBase
-from tfep.potentials.openmm import OpenMMPotential
+from tfep.potentials.gromacs import GmxGrompp, GmxMdrun, GmxTraj, GROMACSPotential
+from tfep.potentials.mimic import Cpmd, MiMiCPotential
 from tfep.potentials.tblite import TBLitePotential
-from tfep.utils.cli import SRunLauncher
+from tfep.utils.cli import Launcher, SRunLauncher
 from tfep.utils.misc import atom_to_flattened_indices
 from tfep.utils.parallel import ProcessPoolStrategy, SerialStrategy
 
@@ -66,10 +68,20 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Various hardcoded paths and directory names.
-GMX = 'gmx_mpi_d'
+GMX_EXECUTABLE = 'gmx_mpi_d'
+CPMD_EXECUTABLE = 'cpmd.x'
 
 # Path to this script.
 SCRIPT_DIR_PATH = os.path.dirname(os.path.realpath(__file__))
+
+# GROMACS mdp settings for the force field simulations.
+GROMACS_MDP_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'mdp')
+
+# Directory with shared topology files.
+TOPOL_SHARED_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'topol_shared')
+
+# Directory with the GROMACS topology files of the ligand.
+LIGAND_TOP_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'ligands_gaff2', 'lig_{ligand}')
 
 # Contain all MD and TFEP output for a ligand.
 LIGAND_DIR_PATH = os.path.join(SCRIPT_DIR_PATH, 'p38', 'calculations', 'lig_{ligand}')
@@ -106,9 +118,21 @@ def set_worker_default_dtype(worker):
     torch.set_default_dtype(torch.double)
 
 
+def set_executables():
+    GmxGrompp.EXECUTABLE_PATH = GMX_EXECUTABLE
+    GmxMdrun.EXECUTABLE_PATH = GMX_EXECUTABLE
+    GmxTraj.EXECUTABLE_PATH = GMX_EXECUTABLE
+    Cpmd.EXECUTABLE_PATH = CPMD_EXECUTABLE
+
+
 def set_global_srun_options(queue):
     """Assign a node index to each parallel process running MiMiC and shared srun options."""
     process_idx = queue.get()
+
+    # Executables.
+    set_executables()
+
+    # srun options.
     SRunLauncher.GLOBAL_SRUN_OPTIONS['relative_node_idx'] = process_idx
     SRunLauncher.GLOBAL_SRUN_OPTIONS['cpu_bind'] = 'threads'
     SRunLauncher.GLOBAL_SRUN_OPTIONS['distribution'] = 'block:block:fcyclic'
@@ -164,7 +188,7 @@ def read_reference_potentials(ligand, phase):
 
             # echo 11 | gmx energy -f ener.edr -o ener.xvg
             echo_cmd = ["echo", "Potential"]
-            gmx_energy_cmd = [GMX, 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
+            gmx_energy_cmd = [GMX_EXECUTABLE, 'energy', '-f', edr_file_path, '-o', ref_potentials_file_path]
             with subprocess.Popen(echo_cmd, stdout=subprocess.PIPE) as p1:
                 with subprocess.Popen(gmx_energy_cmd, stdin=p1.stdout) as p2:
                     p2.communicate()
@@ -541,8 +565,6 @@ def select_reference_frame_atoms(
         Pair of atom indices for the axis and plane atoms.
 
     """
-    import itertools
-
     # Order atoms by stability (i.e., less fluctuations).
     atom_order = np.argsort(atom_fluctuations)
     ordered_atom_indices = atom_indices[atom_order]
@@ -611,29 +633,72 @@ class SQMMMPotential(PotentialBase):
     DEFAULT_ENERGY_UNIT = 'kJ/mol'
     DEFAULT_POSITIONS_UNIT = 'angstrom'
 
-    def __init__(self, top_input_file_path, parallelization_strategy):
+    def __init__(
+            self,
+            full_top_file_path,
+            full_structure_file_path,
+            ligand,
+            tmp_working_dir_path,
+            batch_size,
+            parallelization_strategy,
+    ):
         positions_unit = UNIT.angstrom
         energy_unit = UNIT.kJ/UNIT.mole
 
         super().__init__(positions_unit=positions_unit, energy_unit=energy_unit)
 
-        self.register_buffer('ligand_dof_indices', None)  # Initialized in TFEPMap.setup()
+        # Initialized in TFEPMap.setup()
+        self.register_buffer('ligand_dof_indices', None)
 
-        # If no GPU is available, we parallelize over CPUs.
-        if torch.cuda.is_available():
-            openmm_parallelization_strategy = None
-        else:
-            openmm_parallelization_strategy = parallelization_strategy
+        # Move the ligand-only GROMACS topology file to the topology folder.
+        shutil.copyfile(
+            src=os.path.join(TOPOL_SHARED_DIR_PATH, 'ligand_only.top'),
+            dst=os.path.join(TOPOLOGY_DIR_PATH.format(ligand=ligand), 'ligand_only.top'),
+        )
 
-        self.mm = OpenMMPotential(
-            system=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
-            platform=configure_openmm_platform(),
+        # Create temporary working directories.
+        working_dir_paths = [os.path.join(tmp_working_dir_path, f'batch-{i}') for i in range(batch_size)]
+        for dir_path in working_dir_paths:
+            os.makedirs(dir_path, exist_ok=True)
+
+        # Create a tpr for the full system.
+        full_tpr_file_name = 'full.tpr'
+        grompp = GmxGrompp(
+            mdp_input_file_path=os.path.join(GROMACS_MDP_DIR_PATH, 'singlepoint.mdp'),
+            structure_input_file_path=full_structure_file_path,
+            top_input_file_path=full_top_file_path,
+            tpr_output_file_path=full_tpr_file_name,
+        )
+        # Run grompp in the temporary directory so that all log files gets deleted at the end.
+        Launcher().run(grompp, cwd=tmp_working_dir_path)
+        full_tpr_file_path = os.path.join(tmp_working_dir_path, full_tpr_file_name)
+
+        # Create a tpr for the ligand in vacuum.
+        ligand_only_tpr_file_name = 'ligand_only.tpr'
+        grompp = GmxGrompp(
+            mdp_input_file_path=os.path.join(GROMACS_MDP_DIR_PATH, 'singlepoint-vacuum.mdp'),
+            structure_input_file_path=os.path.join(LIGAND_TOP_DIR_PATH.format(ligand=ligand), 'mol_gmx.pdb'),
+            top_input_file_path=os.path.join(TOPOLOGY_DIR_PATH.format(ligand=ligand), 'ligand_only.top'),
+            tpr_output_file_path=ligand_only_tpr_file_name,
+        )
+        # Run grompp in the temporary directory so that all log files gets deleted at the end.
+        Launcher().run(grompp, cwd=tmp_working_dir_path)
+        ligand_only_tpr_file_path = os.path.join(tmp_working_dir_path, ligand_only_tpr_file_name)
+
+        # Initialize the potential energy functions.
+        self.mm_full, self.mm_ligand_only = [GROMACSPotential(
+            tpr_file_path=tpr_file_path,
+            launcher=Launcher(),
             positions_unit=positions_unit,
             energy_unit=energy_unit,
-            system_name='SQM',
             precompute_gradient=True,
-            parallelization_strategy=openmm_parallelization_strategy,
-        )
+            working_dir_path=working_dir_paths,
+            cleanup_working_dir=True,
+            parallelization_strategy=parallelization_strategy,
+            # mdrun_kwargs={'n_thread_mpi_ranks': 1},
+            # mdrun_kwargs={'n_omp_threads_per_mpi_rank': 16},  # TODO: FIX ME
+        ) for tpr_file_path in [full_tpr_file_path, ligand_only_tpr_file_path]]
+
         self.qm = TBLitePotential(
             method='GFN1-xTB',
             numbers=None,  # This is also initialized in TFEPMap.setup()
@@ -646,9 +711,18 @@ class SQMMMPotential(PotentialBase):
         )
 
     def forward(self, batch_positions, batch_cell):
-        energy_mm = self.mm(batch_positions, batch_cell)
+        # GROMACS does not support calculations in vacuum.
+        # To mimic them, we run one in a large periodic box.
+        large_batch_cell = batch_cell.clone()
+        large_batch_cell[:, :3] = batch_cell[:, :3] * 1000.
+
+        # Compute the energies.
+        energy_mm_full = self.mm_full(batch_positions, batch_cell)
+        energy_mm_ligand_only = self.mm_ligand_only(batch_positions[:, self.ligand_dof_indices], large_batch_cell)
         energy_qm = self.qm(batch_positions[:, self.ligand_dof_indices])
-        return energy_mm + energy_qm
+        total = energy_mm_full - energy_mm_ligand_only + energy_qm
+
+        return total
 
 
 def configure_mimic_potential(
@@ -664,8 +738,6 @@ def configure_mimic_potential(
         cleanup_mimic_working_dir,
 ):
     """Create a MiMiCPotential object."""
-    from tfep.potentials.mimic import MiMiCPotential, Cpmd, GmxMdrun, GmxGrompp
-
     # Load the atom map.
     with open(os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'gmx_to_cpmd_atom_indices.json'), 'r') as f:
         # JSON saves keys always as strings. Convert them to integers.
@@ -687,16 +759,13 @@ def configure_mimic_potential(
     cpmd = Cpmd(
         os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'cpmd.inp'),
         '/p/usersoftware/ias-5/ARCHIVE/CPMD/PP/',
-        executable_path='cpmd.x',
     )
     mdrun = GmxMdrun(
-        executable_path='gmx_mpi_d',
         tpr_input_file_path=None,
         default_file_name='gromacs',
         n_omp_threads_per_mpi_rank=n_cpus_per_task,
     )
     grompp = GmxGrompp(
-        executable_path='gmx_mpi_d',
         mdp_input_file_path=os.path.join(MIMIC_MDP_DIR_PATH, f'state{state}.mdp'),
         structure_input_file_path=structure_file_path,
         top_input_file_path=top_input_file_path,
@@ -730,131 +799,6 @@ def configure_mimic_potential(
     )
 
     return potential_energy_func
-
-
-def configure_openmm_platform():
-    """Return and configure the OpenMM Platform."""
-    import openmm
-    if torch.cuda.is_available():
-        platform = openmm.Platform.getPlatformByName('CUDA')
-        platform.setPropertyDefaultValue('Precision', 'double')
-    else:
-        platform = openmm.Platform.getPlatformByName('CPU')
-        n_cpus_per_task = os.getenv('SLURM_CPUS_PER_TASK')
-        if n_cpus_per_task is not None:
-            platform.setPropertyDefaultValue('Threads', n_cpus_per_task)
-    return platform
-
-
-def configure_openmm_system(top_file_path, universe, mlmm):
-    """Create the System with the ML/MM potential.
-
-    If ML/MM is True, the ligand is represented using an ML potential. Otherwise,
-    the ligand is removed (since it is assumed to be modeled by QM).
-
-    """
-    import openmm
-    import openmm.app
-    import openmm.unit
-
-    from openmmml import MLPotential
-
-    # Load GROMACS topology file. MDAnalysis gives the box vectors in Angstroms
-    # while OpenMM takes nanometers.
-    top = openmm.app.GromacsTopFile(
-        top_file_path,
-        periodicBoxVectors=universe.trajectory[0].triclinic_dimensions / 10,
-        includeDir=os.path.join(SCRIPT_DIR_PATH, 'topol_shared'),
-    )
-
-    # Create MM system.
-    system = top.createSystem(
-        nonbondedMethod=openmm.app.PME,
-        nonbondedCutoff=1.1*openmm.unit.nanometer,
-        constraints=None,
-        rigidWater=False,
-        switchDistance=1.*openmm.unit.nanometer,
-        ewaldErrorTolerance=1e-5,
-    )
-
-    # OpenMM positions must have whole molecules, but GROMACS cuts bonds across
-    # boundary conditions in the trr files. MDAnalysis has an unwrap() transform
-    # to fix it but it's very slow. Instead we turn on boundary conditions in OpenMM.
-    forces = system.getForces()
-    for force in forces:
-        if force.__class__.__name__ in {'HarmonicBondForce', 'HarmonicAngleForce', 'PeriodicTorsionForce'}:
-            force.setUsesPeriodicBoundaryConditions(True)
-        elif isinstance(force, openmm.NonbondedForce):
-            force.setExceptionsUsePeriodicBoundaryConditions(True)
-
-    # Set treatments of the ligand atoms.
-    ligand_atoms = universe.select_atoms('resname MOL')
-    ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms]
-    if mlmm:
-        # Create ML system.
-        system = MLPotential('ani2x').createMixedSystem(top.topology, system, ligand_atom_indices)
-    else:
-        ligand_atom_indices_set = set(ligand_atom_indices)
-
-        # Remove all ligand-ligand interactions.
-        forces = system.getForces()
-        force_indices_to_remove = []
-        for force_idx, force in enumerate(forces):
-            # Bonds.
-            if isinstance(force, openmm.HarmonicBondForce):
-                copied_force = openmm.HarmonicBondForce()
-                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
-                for bond_idx in range(force.getNumBonds()):
-                    pars = force.getBondParameters(bond_idx)
-                    # Add the interaction only if all particles belong to the ligand.
-                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:2]]):
-                        copied_force.addBond(*pars)
-
-            # Angles.
-            elif isinstance(force, openmm.HarmonicAngleForce):
-                copied_force = openmm.HarmonicAngleForce()
-                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
-                for angle_idx in range(force.getNumAngles()):
-                    pars = force.getAngleParameters(angle_idx)
-                    # Add the interaction only if all particles belong to the ligand.
-                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:3]]):
-                        copied_force.addAngle(*pars)
-
-            # Torsions.
-            elif isinstance(force, openmm.PeriodicTorsionForce):
-                copied_force = openmm.PeriodicTorsionForce()
-                copied_force.setUsesPeriodicBoundaryConditions(force.usesPeriodicBoundaryConditions())
-                for torsion_idx in range(force.getNumTorsions()):
-                    pars = force.getTorsionParameters(torsion_idx)
-                    # Add the interaction only if all particles belong to the ligand.
-                    if not all([particle_idx in ligand_atom_indices_set for particle_idx in pars[:4]]):
-                        copied_force.addTorsion(*pars)
-
-            # Nonbonded.
-            elif isinstance(force, openmm.NonbondedForce):
-                # For the Nonbonded, we remove the ligand-ligand interactions by
-                # adding a bunch of exceptions. Note that with this implementation
-                # we remove also the ligand-ligand PME interactions, which we don't
-                # want but its effect is negligible.
-                for i, particle1 in enumerate(ligand_atom_indices[:-1]):
-                    for particle2 in ligand_atom_indices[i+1:]:
-                        force.addException(particle1, particle2, 0.0, 0.0, 0.0, replace=True)
-                # Do not remove this force.
-                continue
-
-            # Do not modify this force.
-            else:
-                continue
-
-            # Update system.
-            system.addForce(copied_force)
-            force_indices_to_remove.append(force_idx)
-
-        # Remove the old forces with the ligand-ligand interactions.
-        for force_idx in reversed(force_indices_to_remove):
-            system.removeForce(force_idx)
-
-    return system
 
 
 # =============================================================================
@@ -1076,21 +1020,8 @@ class TFEPMap(tfep.app.mixedmaf.MixedMAFMap):
     def setup(self, *args, **kwargs):
         super().setup(*args, **kwargs)
 
-        # Configure OpenMM potential.
-        if isinstance(self._potential_energy_func, OpenMMPotential):
-            # The OpenMM Context needs to be created on the device used.
-            self._potential_energy_func.system = configure_openmm_system(
-                self._potential_energy_func.system,  # This is now the path to the top file.
-                self.dataset.universe,
-                mlmm=True,
-            )
-        elif isinstance(self._potential_energy_func, SQMMMPotential):
-            # Create a new System for the full system minus the ligand.
-            self._potential_energy_func.mm.system = configure_openmm_system(
-                self._potential_energy_func.mm.system,  # This is now the path to the top file.
-                self.dataset.universe,
-                mlmm=False,
-            )
+        # Configure SQM/MM potential.
+        if isinstance(self._potential_energy_func, SQMMMPotential):
             # Find the ligand's atoms.
             ligand_atoms = self.dataset.universe.select_atoms('resname MOL')
             ligand_atom_indices = [a.ix.tolist() for a in ligand_atoms]
@@ -1163,9 +1094,6 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
     set_worker_default_dtype(worker=None)
     torch.multiprocessing.set_start_method('forkserver')
 
-    # Whether to accellerate ML potential on GPU.
-    use_gpu = (potential in {'ml', 'sqm'}) and torch.cuda.is_available()
-
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(ligand=ligand, phase=phase)
 
@@ -1179,7 +1107,7 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
         max_steps = -1
 
         # Whether MiMiC working directory is deleted at the end of execution.
-        cleanup_mimic_working_dir = potential == 'dft'
+        cleanup_tmp_working_dir = potential in {'dft', 'sqm'}
 
         # Whether to run multiple instances of MiMiC to compute single-point
         # energies and forces serially or in parallel.
@@ -1189,7 +1117,7 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
         batch_size = 1
         max_epochs = None
         max_steps = 1
-        cleanup_mimic_working_dir = False
+        cleanup_tmp_working_dir = False
         serial = True
         output_dir_name = 'debug-'+output_dir_name
 
@@ -1198,9 +1126,9 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
 
     # If we don't find SLURM variables we assume we're running locally and
     # run two tasks (1 for GROMACS and 1 for CPMD) on a single node.
-    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK', 2))
+    n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK', 4))
     n_nodes = int(os.getenv('SLURM_JOB_NUM_NODES', 1))
-    n_tasks = int(os.getenv('SLURM_NTASKS', 2))
+    n_tasks = int(os.getenv('SLURM_NTASKS', batch_size))
 
     n_tasks_per_node = n_tasks // n_nodes
     assert n_tasks % n_nodes == 0
@@ -1239,24 +1167,18 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
     with create_parallelization_strategy(n_processes, batch_size, serial=serial) as parallelization_strategy:
         if potential == 'mock':
             potential_energy_func = MockPotential()
-        elif potential == 'ml':
-            # This makes sense only on GPU at the moment, otherwise we need a parallelization strategy.
-            assert use_gpu
-            potential_energy_func = OpenMMPotential(
-                system=top_input_file_path,  # Hack. The context is initialized in TFEPMap.setup().
-                platform=configure_openmm_platform(),
-                positions_unit=UNIT.angstrom,
-                energy_unit=UNIT.kJ/UNIT.mole,
-                system_name='ML/MM',
-                precompute_gradient=True,
-            )
         elif potential == 'sqm':
+            tmp_working_dir_path = os.path.join(root_output_dir_path, 'tmp_gromacs_workdir')
             potential_energy_func = SQMMMPotential(
-                top_input_file_path=top_input_file_path,
+                full_top_file_path=top_input_file_path,
+                full_structure_file_path=structure_file_path,
+                ligand=ligand,
+                tmp_working_dir_path=tmp_working_dir_path,
+                batch_size=batch_size,
                 parallelization_strategy=parallelization_strategy,
             )
         elif potential == 'dft':
-            root_mimic_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
+            tmp_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
             potential_energy_func = configure_mimic_potential(
                 batch_size,
                 n_tasks_per_node,
@@ -1266,8 +1188,8 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
                 structure_file_path,
                 top_input_file_path,
                 format_kwargs,
-                root_mimic_working_dir_path,
-                cleanup_mimic_working_dir,
+                tmp_working_dir_path,
+                cleanup_tmp_working_dir,
             )
 
         # Create the model.
@@ -1290,9 +1212,9 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
             save_on_train_epoch_end=True,  # Save checkpoint at the end of an epoch.
         )
         trainer = lightning.Trainer(
-            accelerator='cuda' if use_gpu else 'cpu',
+            accelerator='cpu',
             # With MiMiC on multiple nodes, run PyTorch on a single node.
-            strategy='auto' if use_gpu else 'single_device',
+            strategy='single_device',
             logger=True,  # Lightning logging (e.g., loss function).
             callbacks=[checkpoint_callback],
             max_epochs=max_epochs,
@@ -1305,8 +1227,8 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
         trainer.fit(tfep_map, ckpt_path='last')
 
     # Remove working dir path.
-    if cleanup_mimic_working_dir:
-        shutil.rmtree(root_mimic_working_dir_path)
+    if cleanup_tmp_working_dir:
+        shutil.rmtree(tmp_working_dir_path)
 
 
 def run_preprocess(
@@ -1600,7 +1522,6 @@ def run_estimate(ligand, phase, output_dir_name='tfep'):
         json.dump(result, f)
 
 
-
 if __name__ == '__main__':
     # The arguments passed through the command line overwrite the SLURM variables.
     import argparse
@@ -1652,6 +1573,9 @@ if __name__ == '__main__':
         np.random.seed(args.seed)
         torch.manual_seed(args.seed)
     del args.seed
+
+    # Set executables.
+    set_executables()
 
     # Execute subprogram.
     subprogram = args.subprogram
