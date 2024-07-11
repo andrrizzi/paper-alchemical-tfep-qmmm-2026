@@ -412,7 +412,7 @@ def match_waters(
     # We take a larger buffer in the matched than in the reference so that there
     # are at least as many neighbor atoms as in the reference.
     ref_atom_groups = _get_groups(ref_universe, neighbor_distance_cutoff, ligand_scaffold_selection, water_selection)
-    matched_atom_groups = _get_groups(matched_universe, neighbor_distance_cutoff+2., ligand_scaffold_selection, water_selection)
+    matched_atom_groups = _get_groups(matched_universe, neighbor_distance_cutoff+3., ligand_scaffold_selection, water_selection)
 
     # MDAnalysis.analysis.distances.distance_array takes a "box" arguments but
     # based on quick tests does not seem to support PBCs. To avoid problems, we
@@ -581,7 +581,7 @@ def select_reference_frame_atoms(
     # Make sure all the neighbor atoms are within the same PBC image before getting
     # the positions.
     ligand_atom_group = universe.select_atoms(ligand_selection)
-    neighbor_selection_str = f'({solvent_selection}) and around {neighbor_distance_cutoff+2} ({ligand_selection})'
+    neighbor_selection_str = f'({solvent_selection}) and around {neighbor_distance_cutoff+3} ({ligand_selection})'
     neighbor_atom_group = universe.select_atoms(neighbor_selection_str, updating=True)
     universe.trajectory.add_transformations(
         MDAnalysis.transformations.unwrap(ligand_atom_group),
