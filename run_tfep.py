@@ -1001,6 +1001,11 @@ class TFEPMap(tfep.app.mixedmaf.MixedMAFMap):
         self._ref_solvent_atom_indices = cached_atom_indices['ref_solvent_atom_indices']
         self._matched_solvent_atom_indices = cached_atom_indices['matched_solvent_atom_indices']
 
+    def load_state_dict(self, state_dict, *args, **kwargs):
+        # There is currently no way in pytorch to load a buffer of initially unknown shape.
+        self._flow.flow._propagated_indices = state_dict['_flow.flow._propagated_indices']
+        super().load_state_dict(state_dict, *args, **kwargs)
+
     def create_partial_flow(self, flow: torch.nn.Module, return_partial: bool = False) -> torch.nn.Module:
         """Override TFEPMapBase.create_partial_flow()."""
         flow = super().create_partial_flow(flow, return_partial)
