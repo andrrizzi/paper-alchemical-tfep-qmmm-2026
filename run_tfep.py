@@ -695,8 +695,7 @@ class SQMMMPotential(PotentialBase):
             working_dir_path=working_dir_paths,
             cleanup_working_dir=True,
             parallelization_strategy=parallelization_strategy,
-            # mdrun_kwargs={'n_thread_mpi_ranks': 1},
-            # mdrun_kwargs={'n_omp_threads_per_mpi_rank': 16},  # TODO: FIX ME
+            on_mdrun_error='nan',
         ) for tpr_file_path in [full_tpr_file_path, ligand_only_tpr_file_path]]
 
         self.qm = TBLitePotential(
