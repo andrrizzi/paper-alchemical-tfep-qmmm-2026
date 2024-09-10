@@ -528,7 +528,6 @@ def select_reference_frame_atoms(
     ligand_selection,
     solvent_selection,
     neighbor_distance_cutoff,
-    step,
     ref_solvent_atom_indices,
     matched_solvent_atom_indices,
     n_max_atoms=10,
@@ -548,8 +547,6 @@ def select_reference_frame_atoms(
     ligand_selection : str
         The MDAnalysis selection string to select the ligand. This is used to center
         the atoms in the periodic box for testing collinearity.
-    step : int
-        How many frames to skip to subsample the trajectory when testing collinearity.
     ref_solvent_atom_indices : numpy.ndarray
         Shape (n_matched_solvent_atoms,). The reference indices for solvent atom matching.
     matched_solvent_atom_indices : numpy.ndarray
@@ -589,15 +586,14 @@ def select_reference_frame_atoms(
         MDAnalysis.transformations.wrap(neighbor_atom_group),
     )
 
-    # We don't avoid the first frame here even if its identical for all repeats
-    # to keep the same policy checked in MixedMAFMap.
-    atoms_positions = []
-    for frame_idx in range(0, len(universe.trajectory), step):
+    # Collect the subset of atom positions that we need to test collinearity.
+    atoms_positions = np.empty((len(universe.trajectory), len(ordered_atom_indices), 3))
+    for frame_idx, ts in enumerate(universe.trajectory):
         # We need to check collinearity after the solvent atoms have exchanged.
-        positions = universe.trajectory[frame_idx].positions
+        positions = ts.positions
         positions[ref_solvent_atom_indices] = positions[matched_solvent_atom_indices[frame_idx]]
-        atoms_positions.append(positions[ordered_atom_indices])
-    atoms_positions = torch.tensor(np.array(atoms_positions))
+        atoms_positions[frame_idx] = positions[ordered_atom_indices]
+    atoms_positions = torch.from_numpy(atoms_positions).to(torch.get_default_dtype())
 
     # Select the most stable non-collinear combination of three atoms..
     for trial_indices in itertools.combinations(range(n_max_atoms), 3):
@@ -1225,7 +1221,7 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
             max_epochs=max_epochs,
             max_steps=max_steps,
             log_every_n_steps=1,  # Log at every training step.
-            gradient_clip_val=2000,  # Clip gradients.
+            gradient_clip_val=3000,  # Clip gradients.
             profiler='simple',
             default_root_dir=root_output_dir_path,  # Where to save logs (if different from ModelCheckpoint).
         )
@@ -1277,14 +1273,14 @@ def run_preprocess(
     )
     fix_universe_elements(universe)
 
+    # --------------------------------------------------- #
+    # Step 1: Determine the mapped and conditioning atoms #
+    # --------------------------------------------------- #
     # We determine the neighbor only based on max_n_samples frames to avoid reading
     # the entire trajectory from disk.
     max_n_samples = min(len(universe.trajectory), max_n_samples)
     step = int(np.ceil(len(universe.trajectory) / max_n_samples))
 
-    # --------------------------------------------------- #
-    # Step 1: Determine the mapped and conditioning atoms #
-    # --------------------------------------------------- #
     # TODO: FOR SOLVENT, WE CONSIDER ONLY WATER RIGHT NOW. EXTEND THIS TO IONS?
     # We map and condition the map based on the ligand's neighbor atoms from the
     # protein and the water. Water molecules exchange so we select the most commonly
@@ -1388,7 +1384,6 @@ def run_preprocess(
         ligand_selection=ligand_selection,
         solvent_selection=water_selection,
         neighbor_distance_cutoff=conditioning_distance_cutoff,
-        step=step,
         ref_solvent_atom_indices=ref_water_atom_indices,
         matched_solvent_atom_indices=matched_water_atom_indices,
     )
