@@ -1019,7 +1019,8 @@ class TFEPMap(tfep.app.mixedmaf.MixedMAFMap):
 
     def forward(self, batch):
         """Override TFEPMapBase.forward()."""
-        return self._flow(batch['positions'], batch['trajectory_sample_index'])
+        y, log_det_J = self._flow(batch['positions'], batch['trajectory_sample_index'])
+        return dict(positions=y, log_det_J=log_det_J)
 
     def setup(self, *args, **kwargs):
         super().setup(*args, **kwargs)
@@ -1032,7 +1033,7 @@ class TFEPMap(tfep.app.mixedmaf.MixedMAFMap):
             self._potential_energy_func.ligand_dof_indices = atom_to_flattened_indices(torch.tensor(ligand_atom_indices))
 
             # Convert element symbols to numbers for tblite.
-            element_to_number = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'F': 9}
+            element_to_number = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'F': 9, 'S': 16}
             ligand_elements = [a.element.upper() for a in ligand_atoms]
             numbers = np.array([element_to_number[x] for x in ligand_elements])
             self._potential_energy_func.qm.numbers = numbers
@@ -1132,9 +1133,9 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
     # run two tasks (1 for GROMACS and 1 for CPMD) on a single node.
     n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK', 4))
     n_nodes = int(os.getenv('SLURM_JOB_NUM_NODES', 1))
-    n_tasks = int(os.getenv('SLURM_NTASKS', batch_size))
+    n_tasks_per_node = int(os.getenv('SLURM_NTASKS_PER_NODE', 1))
 
-    n_tasks_per_node = n_tasks // n_nodes
+    n_tasks = n_tasks_per_node * n_nodes
     assert n_tasks % n_nodes == 0
     assert batch_size % n_nodes == 0
 
