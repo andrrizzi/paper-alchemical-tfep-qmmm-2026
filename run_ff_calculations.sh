@@ -3,11 +3,16 @@ source /p/usersoftware/ias-5/MODULES/JURECA-DC/mimic_06.05.2023.sh
 #source /p/usersoftware/ias-5/MODULES/JUWELS/mimic_15.03.2023+plumed-2.8.1.sh
 deactivate
 eval "$(conda shell.bash hook)"
-source /p/project/covcovds/arizzi/PROGRAMS/miniforge3/etc/profile.d/mamba.sh
+source /p/project1/mtfep2024/arizzi/miniforge3/etc/profile.d/mamba.sh
 mamba activate tfep
 
 
 LIGANDS=(3fln 2j 2v 2g 2z 2l 3fly 2k 2aa 3flz 2u 2q 2n 2ee 3flq 2p 2x 2y 2f 3fmk 3fmh 2gg 2h 2o 2t 2ff 2c 2r 2i 3flw 2m 2e 2bb 2s)
+DONE=(3fln 2j 2v 2g 2z 2l 3fly 2k 2f)
+FROMMIN=(2n 2ee 3flq 2p 2x 2y 3fmk 3fmh 2gg 2h 2o 2t 2ff 2c 2r 2i 3flw 2m 2e 2bb 2s)
+FROMEQ=()
+INPROGRESS=(2aa 3flz)
+LIGANDS=(2u 2q)
 
 date
 
