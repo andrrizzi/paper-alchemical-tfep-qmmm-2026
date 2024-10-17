@@ -229,7 +229,6 @@ def find_ligand_neighbors(
 
     """
     import statistics
-    print(mapped_distance_cutoff, conditioning_distance_cutoff)
 
     assert mapped_distance_cutoff < conditioning_distance_cutoff
     cutoffs = [mapped_distance_cutoff, conditioning_distance_cutoff]
@@ -529,7 +528,6 @@ def select_reference_frame_atoms(
     ligand_selection,
     solvent_selection,
     neighbor_distance_cutoff,
-    step,
     ref_solvent_atom_indices,
     matched_solvent_atom_indices,
     n_max_atoms=10,
@@ -549,8 +547,6 @@ def select_reference_frame_atoms(
     ligand_selection : str
         The MDAnalysis selection string to select the ligand. This is used to center
         the atoms in the periodic box for testing collinearity.
-    step : int
-        How many frames to skip to subsample the trajectory when testing collinearity.
     ref_solvent_atom_indices : numpy.ndarray
         Shape (n_matched_solvent_atoms,). The reference indices for solvent atom matching.
     matched_solvent_atom_indices : numpy.ndarray
@@ -590,15 +586,14 @@ def select_reference_frame_atoms(
         MDAnalysis.transformations.wrap(neighbor_atom_group),
     )
 
-    # We don't avoid the first frame here even if its identical for all repeats
-    # to keep the same policy checked in MixedMAFMap.
-    atoms_positions = []
-    for frame_idx in range(0, len(universe.trajectory), step):
+    # Collect the subset of atom positions that we need to test collinearity.
+    atoms_positions = np.empty((len(universe.trajectory), len(ordered_atom_indices), 3))
+    for frame_idx, ts in enumerate(universe.trajectory):
         # We need to check collinearity after the solvent atoms have exchanged.
-        positions = universe.trajectory[frame_idx].positions
+        positions = ts.positions
         positions[ref_solvent_atom_indices] = positions[matched_solvent_atom_indices[frame_idx]]
-        atoms_positions.append(positions[ordered_atom_indices])
-    atoms_positions = torch.tensor(np.array(atoms_positions))
+        atoms_positions[frame_idx] = positions[ordered_atom_indices]
+    atoms_positions = torch.from_numpy(atoms_positions).to(torch.get_default_dtype())
 
     # Select the most stable non-collinear combination of three atoms..
     for trial_indices in itertools.combinations(range(n_max_atoms), 3):
@@ -736,7 +731,6 @@ def configure_mimic_potential(
         paths_format_kwargs,
         root_mimic_working_dir_path,
         cleanup_mimic_working_dir,
-        ligand,
 ):
     """Create a MiMiCPotential object."""
     # Load the atom map.
@@ -760,16 +754,14 @@ def configure_mimic_potential(
     cpmd = Cpmd(
         os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'cpmd.inp'),
         '/p/usersoftware/ias-5/ARCHIVE/CPMD/PP/',
-    ) 
-
+    )
     mdrun = GmxMdrun(
-        tpr_file_path=None,  
+        tpr_input_path=None,
         default_file_name='gromacs',
         n_omp_threads_per_mpi_rank=n_cpus_per_task,
     )
-
     grompp = GmxGrompp(
-        mdp_input_file_path=os.path.join(MIMIC_MDP_DIR_PATH, f'lig_{ligand}.mdp'), #.mdp file name changed to the ligand name rather than state
+        mdp_input_file_path=os.path.join(MIMIC_MDP_DIR_PATH, f'state{state}.mdp'),
         structure_input_file_path=structure_file_path,
         top_input_file_path=top_input_file_path,
         index_input_file_path=os.path.join(MIMIC_INPUT_DIR_PATH.format(**paths_format_kwargs), 'index.ndx'),
@@ -907,6 +899,8 @@ class PermutationFlow(torch.nn.Module):
     def forward(self, x, trajectory_sample_index):
         # Shape (batch_size, n_water_atoms).
         matched_solvent_dof_indices = self.matched_solvent_dof_indices[trajectory_sample_index]
+
+        # Put the neighbor waters in the DOF indices mapped by the flow.
         x_copy = x.clone()
         x_copy[:, self.ref_solvent_dof_indices] = torch.gather(x, dim=1, index=matched_solvent_dof_indices)
 
@@ -1000,7 +994,6 @@ class TFEPMap(tfep.app.mixedmaf.MixedMAFMap):
         )
 
         # This is used to initialize the permutation flow in create_partial_flow().
-
         self._ref_solvent_atom_indices = cached_atom_indices['ref_solvent_atom_indices']
         self._matched_solvent_atom_indices = cached_atom_indices['matched_solvent_atom_indices']
 
@@ -1022,7 +1015,8 @@ class TFEPMap(tfep.app.mixedmaf.MixedMAFMap):
 
     def forward(self, batch):
         """Override TFEPMapBase.forward()."""
-        return self._flow(batch['positions'], batch['trajectory_sample_index'])
+        y, log_det_J = self._flow(batch['positions'], batch['trajectory_sample_index'])
+        return dict(positions=y, log_det_J=log_det_J)
 
     def setup(self, *args, **kwargs):
         super().setup(*args, **kwargs)
@@ -1035,7 +1029,7 @@ class TFEPMap(tfep.app.mixedmaf.MixedMAFMap):
             self._potential_energy_func.ligand_dof_indices = atom_to_flattened_indices(torch.tensor(ligand_atom_indices))
 
             # Convert element symbols to numbers for tblite.
-            element_to_number = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'F': 9}
+            element_to_number = {'H': 1, 'C': 6, 'N': 7, 'O': 8, 'F': 9, 'S': 16}
             ligand_elements = [a.element.upper() for a in ligand_atoms]
             numbers = np.array([element_to_number[x] for x in ligand_elements])
             self._potential_energy_func.qm.numbers = numbers
@@ -1135,9 +1129,9 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
     # run two tasks (1 for GROMACS and 1 for CPMD) on a single node.
     n_cpus_per_task = int(os.getenv('SLURM_CPUS_PER_TASK', 4))
     n_nodes = int(os.getenv('SLURM_JOB_NUM_NODES', 1))
-    n_tasks = int(os.getenv('SLURM_NTASKS', batch_size))
+    n_tasks_per_node = int(os.getenv('SLURM_NTASKS_PER_NODE', 1))
 
-    n_tasks_per_node = n_tasks // n_nodes
+    n_tasks = n_tasks_per_node * n_nodes
     assert n_tasks % n_nodes == 0
     assert batch_size % n_nodes == 0
 
@@ -1165,9 +1159,10 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
     else:
         top_input_file_path = os.path.join(TOPOLOGY_DIR_PATH.format(**format_kwargs), 'topol_amber.top')
 
-    #paths required for dft calculation
+    # Paths Required for DFT Calculations
     cpmd_input_file_path = os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'cpmd.inp')
     output_json_file_path = os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'gmx_to_cpmd_atom_indices.json')
+
     # We create one parallel process responsible to launch a MiMiC process per node.
     if potential == 'dft':
         n_processes = n_nodes
@@ -1188,11 +1183,8 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
                 parallelization_strategy=parallelization_strategy,
             )
         elif potential == 'dft':
-            #This is where we want to create the .json file as this is where it will be called for the mimic potential
-            #TODO: Want to make this conditional, only run the json file forming commands IF they don't already exist
-
-            create_gmx_to_cpmd_atom_indices_map(cpmd_input_file_path, top_input_file_path,output_json_file_path)
-            #cpmd.inpfile is created in the mimic.py in tfep if it needs to be changed (it likely will be)
+            # Create the gmx_cpmd file which is required when using mimic
+            create_gmx_to_cpmd_atom_indices_map(cpmd_input_file_path, top_input_file_path, output_json_file_path)
             tmp_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
             potential_energy_func = configure_mimic_potential(
                 batch_size,
@@ -1205,10 +1197,7 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
                 format_kwargs,
                 tmp_working_dir_path,
                 cleanup_tmp_working_dir,
-                ligand=ligand,
             )
-
-            print("ran potential_energy_func")
 
         # Create the model.
         tfep_map = TFEPMap(
@@ -1238,7 +1227,7 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
             max_epochs=max_epochs,
             max_steps=max_steps,
             log_every_n_steps=1,  # Log at every training step.
-            gradient_clip_val=2000,  # Clip gradients.
+            gradient_clip_val=3000,  # Clip gradients.
             profiler='simple',
             default_root_dir=root_output_dir_path,  # Where to save logs (if different from ModelCheckpoint).
         )
@@ -1248,15 +1237,13 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
     if cleanup_tmp_working_dir:
         shutil.rmtree(tmp_working_dir_path)
 
-    print(f'files printed to: {root_output_dir_path}')
-
 
 def run_preprocess(
         ligand,
         phase,
         output_dir_name='tfep',
-        mapped_distance_cutoff=3.5, #NOT BEING READ
-        conditioning_distance_cutoff=6.0, #NOT BEING READ
+        mapped_distance_cutoff=3.5,
+        conditioning_distance_cutoff=6.0,
         only_reference_conditioning=True,
         max_n_samples=5*1024,  # Same number used to check collinearity in MixedMAFMap
         stability_threshold=0.5,
@@ -1272,6 +1259,7 @@ def run_preprocess(
 
     """
     import networkx as nx
+
     # Kwargs dictionary to be passed to format() to determine various file/directory paths.
     format_kwargs = dict(ligand=ligand, phase=phase)
 
@@ -1291,14 +1279,14 @@ def run_preprocess(
     )
     fix_universe_elements(universe)
 
+    # --------------------------------------------------- #
+    # Step 1: Determine the mapped and conditioning atoms #
+    # --------------------------------------------------- #
     # We determine the neighbor only based on max_n_samples frames to avoid reading
     # the entire trajectory from disk.
     max_n_samples = min(len(universe.trajectory), max_n_samples)
     step = int(np.ceil(len(universe.trajectory) / max_n_samples))
 
-    # --------------------------------------------------- #
-    # Step 1: Determine the mapped and conditioning atoms #
-    # --------------------------------------------------- #
     # TODO: FOR SOLVENT, WE CONSIDER ONLY WATER RIGHT NOW. EXTEND THIS TO IONS?
     # We map and condition the map based on the ligand's neighbor atoms from the
     # protein and the water. Water molecules exchange so we select the most commonly
@@ -1402,7 +1390,6 @@ def run_preprocess(
         ligand_selection=ligand_selection,
         solvent_selection=water_selection,
         neighbor_distance_cutoff=conditioning_distance_cutoff,
-        step=step,
         ref_solvent_atom_indices=ref_water_atom_indices,
         matched_solvent_atom_indices=matched_water_atom_indices,
     )
@@ -1431,7 +1418,6 @@ def run_preprocess(
 
     # Save everything.
     out_dir_path = ROOT_TFEP_OUTPUT_DIR_PATH.format(output_dir_name=output_dir_name, **format_kwargs)
-    print(f'saving files to {out_dir_path}')
     os.makedirs(out_dir_path, exist_ok=True)
     np.savez_compressed(
         os.path.join(out_dir_path, 'preprocess.npz'),
