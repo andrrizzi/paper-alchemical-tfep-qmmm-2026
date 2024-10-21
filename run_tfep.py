@@ -756,7 +756,7 @@ def configure_mimic_potential(
         '/p/usersoftware/ias-5/ARCHIVE/CPMD/PP/',
     )
     mdrun = GmxMdrun(
-        tpr_input_file_path=None,
+        tpr_input_path=None,
         default_file_name='gromacs',
         n_omp_threads_per_mpi_rank=n_cpus_per_task,
     )
@@ -1179,6 +1179,12 @@ def run_train(ligand, phase, potential='dft', output_dir_name='tfep', debug=Fals
                 parallelization_strategy=parallelization_strategy,
             )
         elif potential == 'dft':
+            #Paths required to run dft calculation
+            cpmd_input_file_path = os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'cpmd.inp')
+            output_json_file_path = os.path.join(MIMIC_INPUT_DIR_PATH.format(**format_kwargs), 'gmx_to_cpmd_atom_indices.json')
+
+            # Create the gmx_cpmd file which is required when using mimic
+            create_gmx_to_cpmd_atom_indices_map(cpmd_input_file_path, top_input_file_path, output_json_file_path)
             tmp_working_dir_path = os.path.join(root_output_dir_path, 'tmp_mimic_workdir')
             potential_energy_func = configure_mimic_potential(
                 batch_size,
